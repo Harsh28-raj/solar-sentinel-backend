@@ -1,10 +1,39 @@
-# 4. Backend APIs
+# API Reference
 
-All services are FastAPI with interactive docs at `/docs`. All responses are JSON. No auth.
+All services are FastAPI, return JSON, and need no authentication. CORS is open (`*`). Interactive OpenAPI docs are served at `<base URL>/docs`.
+
+| Service | Base URL |
+|---|---|
+| Flare AI | `https://solar-sentinel-backend.onrender.com` |
+| MagStorm | `https://solar-sentinel-backend-1.onrender.com` |
+| Satellite risk | `https://solar-sentinel-backend-2.onrender.com` |
+
+## Conventions
+
+- **Errors** use FastAPI's shape, `{"detail": "<message>"}`, with real status codes: **400** for bad input, **502** when an upstream source failed, **503** when the service isn't ready (model not loaded, no data yet).
+- **Fallbacks are flagged.** When a live value is replaced by a cached or default one, the response says so (`pipeline_status`, `*_live`, `tle_source`).
+- **Timestamps** are UTC ISO 8601, except satellite `last_updated` (`YYYY-MM-DD HH:MM:SS` UTC).
+- **Cold starts:** after ~15 min idle the first request can take 30–60 s.
+- **Compatibility:** fields are only ever added. Removing or renaming one requires a new versioned path.
+
+## Endpoint summary
+
+| Service | Method | Path | Purpose |
+|---|---|---|---|
+| Satellite risk | GET | `/api/helio-risk` | All tracked satellites with position and risk |
+| | GET | `/api/search?name=` | Find satellites by name |
+| | GET | `/health` | Source freshness |
+| MagStorm | GET | `/api/v1/infrastructure/impact?mode=live\|simulation` | Storm level, grid heatmap, aviation, actions |
+| | GET | `/api/v1/aurora` | NOAA OVATION aurora forecast |
+| | GET | `/api/v1/briefing` | Plain-language summary of current conditions |
+| | GET | `/health` | Source freshness |
+| Flare AI | POST | `/api/v1/ai/predict-live` | CNN estimate on the latest NASA SDO image, plus NOAA's measured value |
+| | POST | `/api/v1/ai/flare-prediction` | CNN estimate on an uploaded image (multipart `file`) |
+| | GET | `/health` | Model status |
 
 ---
 
-## satellite-risk-api (`solar-sentinel-1`)
+## Satellite risk (`satellite-risk-api`)
 
 Files: `main.py` (routes, satellite list), `fetcher.py` (NOAA X-ray flux), `processor.py` (risk scoring).
 
@@ -72,7 +101,7 @@ Case-insensitive substring match on the in-memory list. Returns up to 15 satelli
 
 ---
 
-## magstorm-api (`solar-sentinel-v2`)
+## MagStorm (`magstorm-api`)
 
 File: `main.py`. Background tasks poll NOAA and cache the values in memory:
 
@@ -81,11 +110,9 @@ File: `main.py`. Background tasks poll NOAA and cache the values in memory:
 
 If a poll fails, the last values stay in use and `pipeline_status` becomes `USING_CACHE_FALLBACK`. Defaults before the first fetch: 450 km/s, Kp 2.5.
 
-> Fixed 2026-10-21: the old plasma URL returned 404, and the Kp parser didn't recognise NOAA's current `{"Kp": …}` format. Before this fix, speed and Kp were silently stuck at the defaults.
-
 ### `GET /health`
 
-Per-source freshness, used by the sidebar "Live data" panel.
+Per-source freshness. The other two services use the same `sources` shape.
 
 ```json
 {
@@ -176,11 +203,11 @@ A plain-language summary of current conditions, cached for 1 hour (regenerated s
 
 ---
 
-## flare-ai-api
+## Flare AI (`flare-ai-api`)
 
 File: `main.py` + `solar_sentinel_cnn.pth` (34 MB, committed as a normal file).
 
-**Model:** 3 conv blocks (32 → 64 → 128 channels, LeakyReLU 0.1, max-pool), then FC 32768 → 256 → 1 with dropout 0.3. Input is a **128×128 grayscale** image scaled to 0–1. The output is **log10 of X-ray flux**.
+**Model** (details in [MODELS.md](MODELS.md#1-flare-cnn-flare-ai-apimainpy)): 3 conv blocks (32 → 64 → 128 channels, LeakyReLU 0.1, max-pool), then FC 32768 → 256 → 1 with dropout 0.3. Input is a **128×128 grayscale** image scaled to 0–1. The output is **log10 of X-ray flux**.
 
 **Accuracy (experimental):** checked in Nov 2026 against NOAA GOES on 22 SDO images over one week. On AIA 94 Å: mean error ≈ 0, mean absolute error ≈ 0.6 decades (~4×), correct flare letter 14/22, but no correlation with rises and falls, and an M2.4 flare was estimated as B-class. On SOHO EIT 195 the estimate was ~500× too high. Show NOAA's measured class next to the AI estimate.
 
@@ -234,12 +261,6 @@ No body. Fetches `sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0094.jpg` (NAS
 ### `GET /health`
 
 `{"status": "healthy" | "degraded", "service": "flare-ai-api", "model_loaded": true, "model_error": null, "time": "...", "sources": [ … ]}`. The single source, `sdo_aia094`, shows when the SDO image was last downloaded, which only happens on a live prediction.
-
----
-
-## flare-cnn-engine (superseded)
-
-The original standalone CNN service. Its model and inference now live in `flare-ai-api`; keep this folder only as a reference or delete it.
 
 ---
 

@@ -1,0 +1,95 @@
+# Deployment & Operations
+
+## Production
+
+| Service | Render service | URL | Root directory |
+|---|---|---|---|
+| Flare AI | `solar-sentinel-backend` | https://solar-sentinel-backend.onrender.com | `flare-ai-api` |
+| MagStorm | `solar-sentinel-backend-1` | https://solar-sentinel-backend-1.onrender.com | `magstorm-api` |
+| Satellite risk | `solar-sentinel-backend-2` | https://solar-sentinel-backend-2.onrender.com | `satellite-risk-api` |
+
+All three deploy automatically on every push to `main`.
+
+## Render configuration
+
+Every service uses the same settings, which are also defined in [`render.yaml`](../render.yaml):
+
+| Setting | Value |
+|---|---|
+| Runtime | Python 3 (`PYTHON_VERSION=3.12.7`; `.python-version` in each folder) |
+| Root Directory | the service folder (see the table above) |
+| Build command | `pip install -r requirements.txt` |
+| Start command | `uvicorn main:app --host 0.0.0.0 --port $PORT` |
+| Health check path | `/health` |
+| Environment variables | none required |
+
+### New environment from scratch
+
+1. Render dashboard → **New** → **Blueprint** → select this repository. Render creates all three services from `render.yaml`.
+2. Wait for the builds. The flare service takes longest (~3–5 min) because of PyTorch.
+3. Check each `/health` (see [Verification](#verification)).
+4. Point the frontend at the new URLs (`VITE_FLARE_API_URL`, `VITE_MAGSTORM_API_URL`, `VITE_SATELLITE_API_URL`, plus `MAGSTORM_API_URL` for the voice proxy) and redeploy it.
+
+To create a single service by hand instead: **New → Web Service**, select the repo, and set **Root Directory** plus the commands above. Forgetting Root Directory is the most common failure (see [Troubleshooting](#troubleshooting)).
+
+## Verification
+
+```bash
+curl https://solar-sentinel-backend.onrender.com/health      # "model_loaded": true
+curl https://solar-sentinel-backend-1.onrender.com/health    # "pipeline_status": "HEALTHY"
+curl https://solar-sentinel-backend-2.onrender.com/health    # xray_flux ok, celestrak_tle ok or snapshot
+
+curl -X POST https://solar-sentinel-backend.onrender.com/api/v1/ai/predict-live
+curl "https://solar-sentinel-backend-1.onrender.com/api/v1/infrastructure/impact?mode=simulation"
+curl "https://solar-sentinel-backend-2.onrender.com/api/search?name=ISS"   # alt ≈ 410–430 km
+```
+
+Expect up to 60 s for the first response if a service was asleep.
+
+## Monitoring
+
+`/health` on every service lists each upstream source as `{ id, name, refresh_seconds, last_updated, ok, error }`.
+
+| Signal | Meaning | Action |
+|---|---|---|
+| flare `status: degraded` | Model weights failed to load | Check the build log. `solar_sentinel_cnn.pth` must be the 34 MB file, not a Git LFS pointer |
+| magstorm `pipeline_status: USING_CACHE_FALLBACK` | Last NOAA poll failed; serving cached values | Usually transient. If it persists, check that NOAA URLs still respond |
+| satellite `celestrak_tle.ok: false` | Running on the bundled snapshot | Expected on Render (CelesTrak is unreachable from there). Refresh the snapshot regularly |
+| `*_live: false` in satellite metadata | NOAA value is a fallback constant | Transient. Check the NOAA endpoint |
+
+## Maintenance: refreshing the TLE snapshot
+
+Satellite positions are propagated from TLEs, and their accuracy degrades by a few km per day. Refresh `satellite-risk-api/tle_snapshot.txt` **at least weekly**:
+
+```bash
+cd satellite-risk-api
+curl -fsS -o tle_snapshot.txt "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle"
+# Sanity check: line count must be a multiple of 3 and in the thousands
+wc -l tle_snapshot.txt
+git commit -am "Refresh TLE snapshot" && git push      # triggers a redeploy
+```
+
+CelesTrak allows one download of a group per 2 h per IP. If `active` times out, download smaller groups (`stations`, `gnss`, `geo`, `weather`, `science`, `starlink`…) and concatenate them.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Build: `Could not open requirements file` | Root Directory not set | Settings → Root Directory = the service folder |
+| Build installs Python 3.13/3.14 and wheels fail | Python not pinned | Set `PYTHON_VERSION=3.12.7`, or keep `.python-version` in the folder |
+| Flare build downloads ~2 GB of CUDA packages | Torch installed from PyPI | Keep `--extra-index-url https://download.pytorch.org/whl/cpu` on its own line in `requirements.txt` |
+| Flare service restarts / out of memory | Free plan RAM (512 MB) | Upgrade that service to a larger instance |
+| Deploy stuck "in progress", no port detected | Startup blocked | Startup must not wait on network calls. CelesTrak is loaded in a background thread for this reason |
+| 503 from predict endpoints | Model not loaded | See `model_error` in `/health` |
+| 502 from `predict-live` | NASA SDO image fetch failed | Retry. SDO occasionally has gaps |
+| Frontend shows network errors for ~1 min | Cold start | Wait, or ping `/health` on all three before a demo |
+
+## Before a demo
+
+```bash
+for u in solar-sentinel-backend solar-sentinel-backend-1 solar-sentinel-backend-2; do
+  curl -s -o /dev/null -w "$u %{http_code} %{time_total}s\n" https://$u.onrender.com/health
+done
+```
+
+Run this about 2 minutes before you start, so all three are awake.
