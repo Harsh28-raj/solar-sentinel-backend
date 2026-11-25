@@ -285,9 +285,10 @@ async def get_infrastructure_impact(mode: str = "live"):
                 {"lat": 9.9312,  "lng": 76.2673, "region": "Kerala Coastal Grid (Kochi)", "alert_level": "GREEN", "value": 0.07}
             ]
         else:
-            s_class = "G4-G5 (Catastrophic Storm)"
+            # NOAA G-scale: Kp 7 = G3 (strong), Kp 8 = G4 (severe), Kp 9 = G5 (extreme)
+            s_class = "G3 (Strong Storm)" if kp < 8.0 else "G4-G5 (Severe Storm)"
             s_color = "#8B0000"
-            action_text = "CRITICAL RISK: Isolate Northern & High-Latitude lines immediately. Shed load by 35%."
+            action_text = "CRITICAL RISK: Isolate vulnerable Northern & High-Latitude lines and prepare for load shedding."
             
             # Catastrophic State Distribution (Realistic physics mapping based on latitude)
             grid_triggers = [

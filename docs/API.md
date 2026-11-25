@@ -30,7 +30,7 @@ In quiet conditions almost nothing is CRITICAL. `curated_top_10` takes up to 4 C
     "flare_class": "C-Class (Small)",
     "x_ray_flux": 2.1e-06,
     "kp_index": 2.3, "kp_live": true,
-    "proton_flux": 0.1,
+    "proton_flux": 0.25, "proton_live": true, "radiation_storm_scale": 0,
     "global_alert": "ACTIVE",
     "live": true,
     "tle_source": "celestrak"
@@ -60,7 +60,7 @@ Satellite object:
 }
 ```
 
-Status thresholds: `> 75` CRITICAL, `> 45` WARNING, otherwise NOMINAL. Flare class from flux: `≥1e-4` X, `≥1e-5` M, `≥1e-6` C, else Quiet. `proton_flux` is a constant 0.1.
+Status thresholds: `> 75` CRITICAL, `> 45` WARNING, otherwise NOMINAL. Flare class from flux: `≥1e-4` X, `≥1e-5` M, `≥1e-6` C, else Quiet. `proton_flux` is the live NOAA GOES ≥10 MeV proton flux in pfu (0.1 if NOAA is unreachable, then `proton_live` is false). `radiation_storm_scale` is the NOAA S-scale from it: S1 ≥ 10 pfu, S2 ≥ 100, S3 ≥ 1,000, S4 ≥ 10,000, S5 ≥ 100,000.
 
 ### `GET /health`
 
@@ -169,7 +169,8 @@ A plain-language summary of current conditions, cached for 1 hour (regenerated s
 |---|---|---|---|
 | < 5 | Nominal | all GREEN | all NOMINAL |
 | 5 – 7 | G1-G2 (Moderate Storm) | northern/NE YELLOW | MONITOR |
-| ≥ 7 | G4-G5 (Catastrophic Storm) | northern/NE RED | 2 routes RE-ROUTED |
+| 7 – 8 | G3 (Strong Storm) | northern/NE RED | 2 routes RE-ROUTED |
+| ≥ 8 | G4-G5 (Severe Storm) | northern/NE RED | 2 routes RE-ROUTED |
 
 `eta_seconds = 1,500,000 / speed` (L1 → Earth travel time).
 

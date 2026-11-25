@@ -24,6 +24,28 @@ def fetch_kp_index():
         pass
     return DEFAULT_KP, False
 
+NOAA_PROTON_URL = "https://services.swpc.noaa.gov/json/goes/primary/integral-protons-6-hour.json"
+DEFAULT_PROTON_FLUX = 0.1  # typical quiet-time background, used only if NOAA is unreachable
+
+def fetch_proton_flux():
+    """Latest GOES >=10 MeV integral proton flux (pfu) from NOAA SWPC. Returns (flux, is_live)."""
+    try:
+        response = requests.get(NOAA_PROTON_URL, timeout=5)
+        response.raise_for_status()
+        data = [r for r in response.json() if r.get('energy') == '>=10 MeV' and r.get('flux') is not None]
+        if data:
+            return float(f"{data[-1]['flux']:.3g}"), True
+    except Exception:
+        pass
+    return DEFAULT_PROTON_FLUX, False
+
+def radiation_storm_scale(proton_flux):
+    """NOAA S-scale: S1 at 10 pfu, each level 10x higher, up to S5 at 100,000 pfu."""
+    for threshold, scale in [(1e5, 5), (1e4, 4), (1e3, 3), (1e2, 2), (10, 1)]:
+        if proton_flux >= threshold:
+            return scale
+    return 0
+
 def fetch_nasa_solar_data():
     """
     NASA/NOAA SWPC se live solar flux data fetch karta hai.
@@ -64,6 +86,7 @@ def fetch_nasa_solar_data():
                     alert_status = "Nominal"
 
         kp, kp_live = fetch_kp_index()
+        protons, protons_live = fetch_proton_flux()
         return {
             "metadata": {
                 "timestamp": "Live",
@@ -71,7 +94,9 @@ def fetch_nasa_solar_data():
                 "x_ray_flux": flux_value,
                 "kp_index": kp,
                 "kp_live": kp_live,
-                "proton_flux": 0.1,  # NASA ke real datasets se simulated
+                "proton_flux": protons,
+                "proton_live": protons_live,
+                "radiation_storm_scale": radiation_storm_scale(protons),
                 "global_alert": alert_status,
                 "live": is_live
             }
@@ -80,6 +105,7 @@ def fetch_nasa_solar_data():
     except Exception as e:
         # Agar Internet ya API down ho, toh ye wala data jayega
         kp, kp_live = fetch_kp_index()
+        protons, protons_live = fetch_proton_flux()
         return {
             "metadata": {
                 "timestamp": "Live",
@@ -87,7 +113,9 @@ def fetch_nasa_solar_data():
                 "x_ray_flux": 3.90817120887732e-07,
                 "kp_index": kp,
                 "kp_live": kp_live,
-                "proton_flux": 0.1,
+                "proton_flux": protons,
+                "proton_live": protons_live,
+                "radiation_storm_scale": radiation_storm_scale(protons),
                 "global_alert": "Nominal",
                 "live": False
             }
