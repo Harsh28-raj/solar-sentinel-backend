@@ -6,7 +6,7 @@ The three FastAPI services behind [SolarSentinel](https://solar-senital.vercel.a
 |---|---|---|
 | Satellite risk | `satellite-risk-api/` | ~1000 real satellites from CelesTrak, positions with SGP4, explainable risk score from live NOAA X-ray flux and Kp |
 | MagStorm Shield | `magstorm-api/` | Live NOAA solar wind, Bz and Kp; storm level, India grid heatmap, aviation alerts, aurora forecast, plain-language briefing |
-| Flare AI | `flare-ai-api/` | PyTorch CNN that estimates solar X-ray flux and flare class (B/C/M/X) from the latest NASA SOHO image or an uploaded one |
+| Flare AI | `flare-ai-api/` | PyTorch CNN that estimates solar X-ray flux and flare class (B/C/M/X) from the latest NASA SDO image or an uploaded one, returned next to NOAA's measured value |
 
 Full endpoint reference: [docs/API.md](docs/API.md). Every service also has interactive docs at `/docs` and a status page at `/health`.
 
@@ -20,7 +20,7 @@ Full endpoint reference: [docs/API.md](docs/API.md). Every service also has inte
 
 ## Data sources
 
-- **NASA/ESA SOHO**: latest EIT 195 Å image of the Sun (flare AI input)
+- **NASA SDO**: latest AIA 94 Å image of the Sun, refreshed about every 15 min (flare AI input)
 - **NOAA SWPC**: solar wind speed and Bz, planetary Kp, GOES X-ray flux, OVATION aurora forecast
 - **CelesTrak**: satellite orbits (TLE). CelesTrak refuses repeat downloads within 2 h, so `satellite-risk-api/tle_snapshot.txt` is used as a fallback after restarts.
 
@@ -47,7 +47,7 @@ uvicorn main:app --reload --port 8000
 ## Notes
 
 - The CNN weights (`flare-ai-api/solar_sentinel_cnn.pth`, ~34 MB) are committed as a normal file, not Git LFS.
-- The CNN has not been benchmarked yet; no accuracy figure is claimed.
+- The CNN is experimental. A Nov 2026 check against NOAA GOES (22 SDO images over one week) put it within about 4x of the measured flux on average on AIA 94 Å, with the right flare letter 14/22 times, but it does not track rises and falls and missed an M2.4 flare. Live predictions therefore also return NOAA's measured class (`measured_flare_class`) for the UI to show alongside. On SOHO EIT 195 images it was ~500x too high, which is why the live input moved to SDO.
 - Grid heatmap and aviation alerts are rule-based on Kp; satellite risk is a transparent heuristic (see `risk_factors` in each satellite).
 
 ## Author

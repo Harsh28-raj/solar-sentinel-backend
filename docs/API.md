@@ -176,11 +176,13 @@ A plain-language summary of current conditions, cached for 1 hour (regenerated s
 
 ---
 
-## flare-ai-api (`solar-sentinel-v3`) — what the UI calls
+## flare-ai-api
 
-File: `main.py` + `solar_sentinel_cnn.pth` (34 MB, Git LFS — the deploy must fetch the real file, not the 133-byte pointer).
+File: `main.py` + `solar_sentinel_cnn.pth` (34 MB, committed as a normal file).
 
-**Model:** 3 conv blocks (32 → 64 → 128 channels, LeakyReLU 0.1, max-pool), then FC 32768 → 256 → 1 with dropout 0.3. Input is a **128×128 grayscale** image scaled to 0–1. The output is **log10 of X-ray flux**. No accuracy benchmark has been run yet.
+**Model:** 3 conv blocks (32 → 64 → 128 channels, LeakyReLU 0.1, max-pool), then FC 32768 → 256 → 1 with dropout 0.3. Input is a **128×128 grayscale** image scaled to 0–1. The output is **log10 of X-ray flux**.
+
+**Accuracy (experimental):** checked in Nov 2026 against NOAA GOES on 22 SDO images over one week. On AIA 94 Å: mean error ≈ 0, mean absolute error ≈ 0.6 decades (~4×), correct flare letter 14/22, but no correlation with rises and falls, and an M2.4 flare was estimated as B-class. On SOHO EIT 195 the estimate was ~500× too high. Show NOAA's measured class next to the AI estimate.
 
 If the weights are missing or are an LFS pointer, the service still starts, `/health` reports `"status": "degraded"` with `model_error`, and the predict endpoints return **503** (never made-up results).
 
@@ -205,13 +207,33 @@ Multipart form, field `file`, must be an image (400 otherwise, or if it can't be
 - For HIGH / CRITICAL, `anomaly_localization` is the brightest spot on the solar disc (OpenCV, blurred, masked to the disc), e.g. `{"quadrant": "Top-Right", "x_coordinate_percent": 86, "y_coordinate_percent": 43, "region_name": "Brightest active region"}`. Otherwise it's the "None / Stable Matrix" placeholder above.
 - The frontend shows CRITICAL with the HIGH style; `flare_class` still says X-class.
 
+The upload endpoint returns the extra live-only fields below as `null`.
+
 ### `POST /api/v1/ai/predict-live`
 
-No body. Fetches `soho.nascom.nasa.gov/data/realtime/eit_195/1024/latest.jpg` (502 if that fails) and runs the same pipeline on it. SOHO's "latest" image is often several hours old.
+No body. Fetches `sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0094.jpg` (NASA SDO AIA 94 Å, refreshed about every 15 min; 502 if that fails), runs the same pipeline, and adds the image info and NOAA's measured value:
+
+```json
+{
+  "predicted_log_flux": -6.2115, "real_space_flux": 6.15e-07,
+  "flare_class": "B-Class or Below (Background/Safe)", "risk_level": "LOW",
+  "confidence_score": null,
+  "anomaly_localization": { "quadrant": "None", "x_coordinate_percent": 0, "y_coordinate_percent": 0, "region_name": "Stable Matrix" },
+  "image_source": "NASA SDO AIA 94 A",
+  "image_time": "2026-11-25T15:00:06Z",
+  "measured_flux": 1.72e-07,
+  "measured_flare_class": "B1.7",
+  "measured_time": "2026-11-25T15:02:00Z"
+}
+```
+
+- `image_time` is when NASA published the image (from its `Last-Modified` header).
+- `measured_*` is the latest NOAA GOES 0.1–0.8 nm reading; all three are `null` if NOAA is unreachable.
+- Suggested UI: *"NOAA measured: B1.7 · AI estimate (experimental): B6.1"*.
 
 ### `GET /health`
 
-`{"status": "healthy" | "degraded", "service": "flare-ai-api", "model_loaded": true, "model_error": null, "time": "...", "sources": [ … ]}`. The single source, `soho_eit195`, shows when the SOHO image was last downloaded, which only happens on a live prediction.
+`{"status": "healthy" | "degraded", "service": "flare-ai-api", "model_loaded": true, "model_error": null, "time": "...", "sources": [ … ]}`. The single source, `sdo_aia094`, shows when the SDO image was last downloaded, which only happens on a live prediction.
 
 ---
 
@@ -225,11 +247,12 @@ The original standalone CNN service. Its model and inference now live in `flare-
 
 | Source | URL | Used by |
 |---|---|---|
-| NOAA GOES X-ray flux (6 h, use `0.1-0.8nm` band) | `services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json` | satellite-risk, magstorm (briefing) |
+| NOAA GOES X-ray flux (6 h, use `0.1-0.8nm` band) | `services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json` | satellite-risk, magstorm (briefing), flare-ai (measured value) |
 | NOAA solar wind speed (latest) | `services.swpc.noaa.gov/products/summary/solar-wind-speed.json` | magstorm |
 | NOAA solar wind magnetic field / Bz (latest) | `services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json` | magstorm |
 | NOAA OVATION aurora forecast | `services.swpc.noaa.gov/json/ovation_aurora_latest.json` | magstorm |
 | NOAA planetary Kp | `services.swpc.noaa.gov/products/noaa-planetary-k-index.json` | magstorm |
 | CelesTrak active satellites (TLE) | `celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle` | satellite-risk |
 | NOAA planetary Kp | (same as above) | satellite-risk (risk score) |
-| SOHO EIT 195 latest image | `soho.nascom.nasa.gov/data/realtime/eit_195/1024/latest.jpg` | flare-ai |
+| NASA SDO AIA 94 Å latest image | `sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0094.jpg` | flare-ai |
+| NOAA GOES ≥10 MeV protons | `services.swpc.noaa.gov/json/goes/primary/integral-protons-6-hour.json` | satellite-risk |

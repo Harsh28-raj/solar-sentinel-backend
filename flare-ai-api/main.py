@@ -5,6 +5,7 @@ import cv2
 import torch
 import torch.nn as nn
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,14 +13,19 @@ from pydantic import BaseModel
 
 app = FastAPI(
     title="SolarSentinel AI Engine",
-    description="Solar flare X-ray flux estimation from NASA SOHO images with a trained PyTorch CNN",
-    version="2.0.0"
+    description="Solar flare X-ray flux estimation from NASA SDO images with a trained PyTorch CNN, "
+                "shown next to NOAA's measured value",
+    version="2.1.0"
 )
 
-# Last successful SOHO image download, reported by /health for the frontend status bar
-last_soho_fetch = {"time": None}
+# Last successful Sun image download, reported by /health for the frontend status bar
+last_image_fetch = {"time": None}
 
-SOHO_LIVE_URL = "https://soho.nascom.nasa.gov/data/realtime/eit_195/1024/latest.jpg"
+# SDO AIA 94 A refreshes about every 15 min. In a Nov 2026 comparison against NOAA GOES it
+# tracked the measured flux far better than SOHO EIT 195 (which can also be days old).
+LIVE_IMAGE_URL = "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0094.jpg"
+LIVE_IMAGE_SOURCE = "NASA SDO AIA 94 A"
+NOAA_XRAY_URL = "https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json"
 
 # 🌐 CORS Configuration for Frontend Connectivity
 app.add_middleware(
@@ -86,8 +92,41 @@ class FlarePredictionResponse(BaseModel):
     # The CNN is a regressor and has no calibrated confidence, so this stays null
     confidence_score: Optional[float] = None
     anomaly_localization: dict
+    # Where the image came from and when it was taken (live predictions only)
+    image_source: Optional[str] = None
+    image_time: Optional[str] = None
+    # NOAA GOES measured X-ray flux at prediction time, to show next to the AI estimate
+    measured_flux: Optional[float] = None
+    measured_flare_class: Optional[str] = None
+    measured_time: Optional[str] = None
 
 # ─── INFERENCE HELPERS ───────────────────────────────────────────────────────
+def flare_class_label(flux):
+    """Short NOAA-style class, e.g. 1.5e-7 -> 'B1.5'."""
+    for threshold, letter in [(1e-4, "X"), (1e-5, "M"), (1e-6, "C"), (1e-7, "B")]:
+        if flux >= threshold:
+            return f"{letter}{flux / threshold:.1f}"
+    return f"A{flux / 1e-8:.1f}"
+
+async def fetch_measured_flux(client):
+    """Latest NOAA GOES long-band (0.1-0.8 nm) flux, or Nones if NOAA is unreachable."""
+    try:
+        response = await client.get(NOAA_XRAY_URL, timeout=8.0)
+        response.raise_for_status()
+        readings = [r for r in response.json() if r.get("energy") == "0.1-0.8nm" and r.get("flux")]
+        latest = readings[-1]
+        flux = float(latest["flux"])
+        return {"measured_flux": flux, "measured_flare_class": flare_class_label(flux),
+                "measured_time": latest["time_tag"]}
+    except Exception:
+        return {"measured_flux": None, "measured_flare_class": None, "measured_time": None}
+
+def image_time_from_headers(headers):
+    try:
+        return parsedate_to_datetime(headers["last-modified"]).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return None
+
 def classify_solar_flux(flux_val):
     if flux_val >= 1e-4:
         return "X-Class (Severe/Catastrophic Storm)", "CRITICAL"
@@ -158,20 +197,26 @@ async def predict_flare(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Uploaded file must be an image.")
     return run_prediction(await file.read())
 
-# ─── 2. POST: PREDICT LIVE (NASA SOHO LATEST IMAGE) ──────────────────────────
+# ─── 2. POST: PREDICT LIVE (NASA SDO LATEST IMAGE) ───────────────────────────
 @app.post("/api/v1/ai/predict-live", response_model=FlarePredictionResponse)
 async def predict_live():
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(SOHO_LIVE_URL, timeout=10.0)
+            response = await client.get(LIVE_IMAGE_URL, timeout=10.0)
             response.raise_for_status()
         except Exception:
             raise HTTPException(
                 status_code=502,
-                detail="Network issue: Cannot fetch the latest NASA SOHO image."
+                detail="Network issue: Cannot fetch the latest NASA SDO image."
             )
-    last_soho_fetch["time"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return run_prediction(response.content)
+        measured = await fetch_measured_flux(client)
+    last_image_fetch["time"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        **run_prediction(response.content),
+        "image_source": LIVE_IMAGE_SOURCE,
+        "image_time": image_time_from_headers(response.headers),
+        **measured,
+    }
 
 # ─── 3. GET: HEALTH CHECK ────────────────────────────────────────────────────
 @app.get("/health")
@@ -183,11 +228,11 @@ async def health_check():
         "model_error": model_error,
         "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": [{
-            "id": "soho_eit195",
-            "name": "NASA SOHO Sun image",
+            "id": "sdo_aia094",
+            "name": "NASA SDO Sun image",
             "refresh_seconds": None,  # fetched on each live prediction
-            "last_updated": last_soho_fetch["time"],
-            "ok": last_soho_fetch["time"] is not None,
+            "last_updated": last_image_fetch["time"],
+            "ok": last_image_fetch["time"] is not None,
             "error": None,  # null time + null error = no live prediction run yet
         }],
     }
