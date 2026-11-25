@@ -8,7 +8,7 @@ All services are FastAPI with interactive docs at `/docs`. All responses are JSO
 
 Files: `main.py` (routes, satellite list), `fetcher.py` (NOAA X-ray flux), `processor.py` (risk scoring).
 
-TLEs come from CelesTrak's `active` group, cached for 2 h. CelesTrak returns **403 if the same IP downloads a group twice within 2 h**, which happens after every Render restart. The service then falls back to the bundled `tle_snapshot.txt` and retries after 2 h (never sooner: repeated requests after a 403 can get the IP blocked).
+At startup the service serves the bundled `tle_snapshot.txt` immediately, then downloads CelesTrak's `active` group **in a background thread** and swaps it in when it arrives (CelesTrak can take over a minute, so it must never block startup or requests). The download is retried every 2 h. CelesTrak returns **403 if the same IP downloads a group twice within 2 h**, which happens after Render restarts; the service then stays on the snapshot until the next attempt (never sooner: repeated requests after a 403 can get the IP blocked).
 
 From the TLEs it keeps ~1000 real satellites: well-known names first (ISS, HST, GOES, INSAT, GSAT, IRNSS…), then an even sample of each orbit class (up to 200 GEO, 100 MEO, 50 HEO, the rest LEO). The list is deterministic, so search results match the dashboard.
 

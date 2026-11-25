@@ -1,5 +1,6 @@
 import os
 import time
+import threading
 import requests
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,7 +35,9 @@ PRIORITY_PREFIXES = [
 # Orbit mix for the rest of the list, so GEO/MEO aren't drowned out by Starlink
 ORBIT_QUOTAS = {"GEO": 200, "MEO": 100, "HEO": 50}
 
-tle_cache = {"sats": [], "fetched_at": 0.0, "source": None, "error": None}
+# fetched_at = last CelesTrak attempt (success or not); loaded_at = when the current list was loaded
+tle_cache = {"sats": [], "fetched_at": 0.0, "loaded_at": 0.0, "source": None, "error": None}
+celestrak_lock = threading.Lock()
 space_weather_cache = {"data": None, "fetched_at": 0.0}
 master_satellites_list = []
 last_report = {"time": None, "flux_live": False}
@@ -63,38 +66,51 @@ def select_satellites(entries):
     chosen += evenly_spaced(buckets["LEO"], remaining - len(chosen))
     return priority + chosen
 
-def load_tles():
-    """Live CelesTrak TLEs, falling back to the bundled snapshot if CelesTrak is unreachable."""
-    try:
-        r = requests.get(CELESTRAK_URL, timeout=45)
-        # 403 here usually means "already downloaded in the last 2 h" (e.g. after a restart)
-        r.raise_for_status()
-        raw = parse_tle_text(r.text)
-        if len(raw) < 100:
-            raise ValueError(f"only {len(raw)} TLEs in CelesTrak response")
-        source, error = "celestrak", None
-    except Exception as e:
-        try:
-            with open(SNAPSHOT_PATH, encoding="utf-8") as f:
-                raw = parse_tle_text(f.read())
-            source, error = "snapshot", f"CelesTrak unavailable ({e}); using bundled snapshot"
-        except OSError:
-            raw, source, error = [], None, f"CelesTrak unavailable ({e}) and no snapshot file"
-
+def set_satellites(raw, source, error):
     entries = []
     for name, line1, line2 in raw:
         try:
             entries.append(make_satrec_entry(name, line1, line2))
         except Exception:
             continue
-
-    tle_cache.update(sats=select_satellites(entries), fetched_at=time.time(), source=source, error=error)
+    tle_cache.update(sats=select_satellites(entries), loaded_at=time.time(), source=source, error=error)
     print(f"Loaded {len(tle_cache['sats'])} satellites from {source}")
 
+def load_snapshot():
+    """Bundled TLE file: instant, so the API can serve right after startup."""
+    try:
+        with open(SNAPSHOT_PATH, encoding="utf-8") as f:
+            set_satellites(parse_tle_text(f.read()), "snapshot", "Live CelesTrak data not loaded yet; using bundled snapshot")
+    except OSError:
+        tle_cache.update(error="No snapshot file and no CelesTrak data yet")
+
+def refresh_from_celestrak():
+    """Runs in a background thread. CelesTrak can be very slow, so it must never block requests."""
+    if not celestrak_lock.acquire(blocking=False):
+        return  # a refresh is already running
+    try:
+        r = requests.get(CELESTRAK_URL, timeout=(10, 60))
+        # 403 here usually means "already downloaded in the last 2 h" (e.g. after a restart)
+        r.raise_for_status()
+        raw = parse_tle_text(r.text)
+        if len(raw) < 100:
+            raise ValueError(f"only {len(raw)} TLEs in CelesTrak response")
+        set_satellites(raw, "celestrak", None)
+    except Exception as e:
+        if tle_cache["source"] != "celestrak":
+            tle_cache["error"] = f"CelesTrak unavailable ({e}); using bundled snapshot"
+        print(f"CelesTrak refresh failed: {e}")
+    finally:
+        tle_cache["fetched_at"] = time.time()
+        celestrak_lock.release()
+
 def get_tles():
+    if not tle_cache["sats"]:
+        load_snapshot()
     # Retry no sooner than every 2 h even after a failure: CelesTrak may block IPs that keep asking
-    if not tle_cache["fetched_at"] or time.time() - tle_cache["fetched_at"] > TLE_REFRESH_SECONDS:
-        load_tles()
+    if time.time() - tle_cache["fetched_at"] > TLE_REFRESH_SECONDS and not celestrak_lock.locked():
+        tle_cache["fetched_at"] = time.time()
+        threading.Thread(target=refresh_from_celestrak, daemon=True).start()
     return tle_cache["sats"]
 
 def get_space_weather():
@@ -148,8 +164,8 @@ def get_risk_dashboard():
 @app.get("/health")
 def health_check():
     """Per-source freshness for the frontend status bar"""
-    tle_time = datetime.fromtimestamp(tle_cache["fetched_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") \
-        if tle_cache["fetched_at"] else None
+    tle_time = datetime.fromtimestamp(tle_cache["loaded_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") \
+        if tle_cache["source"] == "celestrak" else None
     return {
         "status": "healthy",
         "service": "satellite-risk-api",
