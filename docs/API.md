@@ -90,7 +90,7 @@ Per-source freshness, used by the sidebar "Live data" panel.
 ```json
 {
   "status": "healthy", "service": "magstorm-api", "time": "2026-10-21T13:08:21Z",
-  "pipeline_status": "HEALTHY", "ai_briefing_enabled": false,
+  "pipeline_status": "HEALTHY",
   "sources": [
     { "id": "solar_wind", "name": "NOAA solar wind", "refresh_seconds": 60,
       "last_updated": "2026-10-21T13:08:22Z", "ok": true, "error": null }
@@ -124,7 +124,7 @@ A plain-language summary of current conditions, cached for 1 hour (regenerated s
 ```json
 {
   "generated_at": "2026-10-21T13:08:29Z",
-  "source": "template", "model": null,
+  "source": "template",
   "level": "calm",
   "headline": "Space weather is calm",
   "summary": "Kp is 2.3 and the solar wind is blowing at 466 km/s. The Sun's X-ray output is B6.4.",
@@ -134,8 +134,7 @@ A plain-language summary of current conditions, cached for 1 hour (regenerated s
 }
 ```
 
-- `level`, `headline` and `bullets` are always rule-based: NOAA G-scale from Kp, R-scale from X-ray flux, and the aurora boundary.
-- If `ANTHROPIC_API_KEY` is set, `summary` is written by Claude from the same `inputs` (`source: "ai"`, `model` set). On any AI failure it falls back to the template.
+- Everything is rule-based: NOAA G-scale from Kp, R-scale from X-ray flux, and the aurora boundary. `source` is always `"template"`.
 - X-ray comes from `json/goes/primary/xrays-6-hour.json`, long band (`0.1-0.8nm`) only.
 
 ### `GET /api/v1/infrastructure/impact?mode=live|simulation`

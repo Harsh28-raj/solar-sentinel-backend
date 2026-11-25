@@ -26,9 +26,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.7
-      # Optional: AI-written briefing summary. Leave empty to use the rule-based template.
-      - key: ANTHROPIC_API_KEY
-        sync: false
 
   - type: web
     name: solar-sentinel-flare-api

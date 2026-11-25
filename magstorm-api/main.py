@@ -1,14 +1,11 @@
 import asyncio
-import json
 import math
-import os
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
 import httpx
-import anthropic
 from datetime import datetime, timezone
 
 app = FastAPI(
@@ -357,7 +354,6 @@ async def health_check():
         "service": "magstorm-api",
         "time": utc_now_iso(),
         "pipeline_status": cached_space_weather_state["pipeline_status"],
-        "ai_briefing_enabled": bool(os.environ.get("ANTHROPIC_API_KEY")),
         "sources": [{"id": key, **status} for key, status in source_status.items()],
     }
 
@@ -372,18 +368,12 @@ async def get_aurora():
 
 
 # ==========================================
-# DAILY BRIEFING: rule-based status + optional AI-written summary
+# DAILY BRIEFING: rule-based status and summary from live NOAA values
 # ==========================================
-BRIEFING_MODEL = "claude-opus-5-5"
-BRIEFING_MAX_AGE_SECONDS = 3600  # the AI runs at most once an hour unless the storm level changes
-
-BRIEFING_SYSTEM_PROMPT = """You write the space-weather briefing for SolarSentinel, a public dashboard read by students, engineers and curious non-experts in India.
-
-Write 2-3 short sentences in plain English that explain what the current conditions mean for satellites, power grids, radio/GPS and aurora visibility. Use only the measurements you are given; do not invent forecasts, events or numbers. If conditions are calm, say so plainly without adding drama. No markdown, no lists, no greeting."""
+BRIEFING_MAX_AGE_SECONDS = 3600  # regenerated at most once an hour unless the storm level changes
 
 cached_briefing = None
 briefing_lock = asyncio.Lock()
-anthropic_client = None
 
 
 async def fetch_xray_flux():
@@ -489,41 +479,6 @@ def build_template_briefing(inputs):
     }
 
 
-async def write_ai_summary(inputs, headline):
-    """Returns (summary, model) from Claude, or None to keep the rule-based summary."""
-    global anthropic_client
-    if anthropic_client is None:
-        anthropic_client = anthropic.AsyncAnthropic()
-    try:
-        response = await anthropic_client.beta.messages.create(
-            model=BRIEFING_MODEL,
-            max_tokens=16000,
-            output_config={"effort": "low"},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            system=BRIEFING_SYSTEM_PROMPT,
-            messages=[{
-                "role": "user",
-                "content": (
-                    "Current conditions (live NOAA measurements):\n"
-                    f"{json.dumps(inputs, indent=2)}\n\n"
-                    f"Rule-based status: {headline}"
-                ),
-            }],
-        )
-    except anthropic.AuthenticationError:
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] [BRIEFING WARN] ANTHROPIC_API_KEY was rejected; using template briefing")
-        return None
-    except anthropic.APIError as e:
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] [BRIEFING WARN] AI summary failed, using template: {e}")
-        return None
-
-    if response.stop_reason == "refusal":
-        return None
-    text = "".join(block.text for block in response.content if block.type == "text").strip()
-    return (text, response.model) if text else None
-
-
 async def generate_briefing():
     flux = await fetch_xray_flux()
     kp = cached_space_weather_state["kp_index"]
@@ -539,18 +494,10 @@ async def generate_briefing():
     }
     briefing = build_template_briefing(inputs)
 
-    source, model = "template", None
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        ai = await write_ai_summary(inputs, briefing["headline"])
-        if ai:
-            briefing["summary"], model = ai
-            source = "ai"
-
     return {
         "generated_at": utc_now_iso(),
         "generated_ts": datetime.now(timezone.utc).timestamp(),
-        "source": source,
-        "model": model,
+        "source": "template",
         **briefing,
         "inputs": inputs,
     }

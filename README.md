@@ -28,9 +28,8 @@ Full endpoint reference: [docs/API.md](docs/API.md). Every service also has inte
 
 `render.yaml` defines all three services.
 
-1. Render dashboard → **New** → **Blueprint** → select this repo.
-2. Optionally set `ANTHROPIC_API_KEY` on the magstorm service for AI-written briefings.
-3. After the first deploy, check each service's `/health`. The flare API should report `"model_loaded": true`.
+1. Render dashboard → **New** → **Blueprint** → select this repo. No API keys are needed.
+2. After the first deploy, check each service's `/health`. The flare API should report `"model_loaded": true`.
 
 The free plan sleeps after ~15 min idle; the first request after that takes 30–60 s. PyTorch is the heaviest dependency: if the flare API runs out of memory on the free plan, move it to a larger instance.
 
