@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+numpy
+opencv-python-headless
+pydantic
+python-multipart
+httpx

@@ -1,0 +1,197 @@
+import os
+import httpx
+import numpy as np
+import cv2
+import torch
+import torch.nn as nn
+from datetime import datetime, timezone
+from typing import Optional
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+app = FastAPI(
+    title="SolarSentinel AI Engine",
+    description="Solar flare X-ray flux estimation from NASA SOHO images with a trained PyTorch CNN",
+    version="2.0.0"
+)
+
+# Last successful SOHO image download, reported by /health for the frontend status bar
+last_soho_fetch = {"time": None}
+
+SOHO_LIVE_URL = "https://soho.nascom.nasa.gov/data/realtime/eit_195/1024/latest.jpg"
+
+# 🌐 CORS Configuration for Frontend Connectivity
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ─── CNN MODEL (same architecture the weights were trained with) ─────────────
+class SolarSentinelCNN(nn.Module):
+    def __init__(self):
+        super(SolarSentinelCNN, self).__init__()
+        self.conv1 = nn.Conv2d(1, 32, kernel_size=3, stride=1, padding=1)
+        self.act1 = nn.LeakyReLU(0.1)
+        self.pool1 = nn.MaxPool2d(2, 2)
+
+        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1)
+        self.act2 = nn.LeakyReLU(0.1)
+        self.pool2 = nn.MaxPool2d(2)
+
+        self.conv3 = nn.Conv2d(64, 128, kernel_size=3, padding=1)
+        self.act3 = nn.LeakyReLU(0.1)
+        self.pool3 = nn.MaxPool2d(2)
+
+        self.flatten = nn.Flatten()
+        self.fc1 = nn.Linear(128 * 16 * 16, 256)
+        self.act4 = nn.LeakyReLU(0.1)
+        self.dropout = nn.Dropout(0.3)
+        self.fc_out = nn.Linear(256, 1)
+
+    def forward(self, x):
+        x = self.pool1(self.act1(self.conv1(x)))
+        x = self.pool2(self.act2(self.conv2(x)))
+        x = self.pool3(self.act3(self.conv3(x)))
+        x = self.flatten(x)
+        x = self.dropout(self.act4(self.fc1(x)))
+        return self.fc_out(x).squeeze(-1)
+
+MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "solar_sentinel_cnn.pth")
+model = SolarSentinelCNN()
+model_error = None
+
+# A Git LFS pointer is ~130 bytes; the real weights are ~34 MB
+if not os.path.exists(MODEL_PATH):
+    model_error = f"{os.path.basename(MODEL_PATH)} not found"
+elif os.path.getsize(MODEL_PATH) < 1_000_000:
+    model_error = "weights file is a Git LFS pointer, not the real model (run `git lfs pull`)"
+else:
+    try:
+        model.load_state_dict(torch.load(MODEL_PATH, map_location=torch.device("cpu")))
+        model.eval()
+    except Exception as e:
+        model_error = f"could not load weights: {e}"
+
+print("✅ CNN weights loaded" if model_error is None else f"⚠️ CNN not loaded: {model_error}")
+
+# 📑 Pydantic Schemas for Swagger Documentation
+class FlarePredictionResponse(BaseModel):
+    predicted_log_flux: float
+    real_space_flux: float
+    flare_class: str
+    risk_level: str
+    # The CNN is a regressor and has no calibrated confidence, so this stays null
+    confidence_score: Optional[float] = None
+    anomaly_localization: dict
+
+# ─── INFERENCE HELPERS ───────────────────────────────────────────────────────
+def classify_solar_flux(flux_val):
+    if flux_val >= 1e-4:
+        return "X-Class (Severe/Catastrophic Storm)", "CRITICAL"
+    elif flux_val >= 1e-5:
+        return "M-Class (Moderate/Grid Injections)", "HIGH"
+    elif flux_val >= 1e-6:
+        return "C-Class (Minor Fluctuations)", "MEDIUM"
+    return "B-Class or Below (Background/Safe)", "LOW"
+
+def locate_brightest_region(gray):
+    """Brightest spot on the solar disc (smoothed so single hot pixels don't win).
+    The circular mask keeps out the text labels in the image corners."""
+    h, w = gray.shape
+    mask = np.zeros_like(gray)
+    cv2.circle(mask, (w // 2, h // 2), int(min(h, w) * 0.45), 255, -1)
+    blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=max(1.0, min(h, w) / 100))
+    _, _, _, (x, y) = cv2.minMaxLoc(blurred, mask=mask)
+
+    x_pct, y_pct = round(100 * x / w), round(100 * y / h)
+    vertical = "Top" if y_pct < 50 else "Bottom"
+    horizontal = "Left" if x_pct < 50 else "Right"
+    return {
+        "quadrant": f"{vertical}-{horizontal}",
+        "x_coordinate_percent": x_pct,
+        "y_coordinate_percent": y_pct,
+        "region_name": "Brightest active region",
+    }
+
+NO_LOCALIZATION = {
+    "quadrant": "None",
+    "x_coordinate_percent": 0,
+    "y_coordinate_percent": 0,
+    "region_name": "Stable Matrix",
+}
+
+def run_prediction(image_bytes: bytes):
+    if model_error is not None:
+        raise HTTPException(status_code=503, detail=f"AI model unavailable: {model_error}")
+
+    img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        raise HTTPException(status_code=400, detail="Could not decode the image.")
+
+    # Same preprocessing as training: 128x128 grayscale scaled to 0-1
+    img_resized = cv2.resize(img, (128, 128)).astype(np.float32) / 255.0
+    input_tensor = torch.from_numpy(img_resized).unsqueeze(0).unsqueeze(0)
+
+    with torch.no_grad():
+        log_flux = model(input_tensor).item()
+
+    real_flux = 10 ** log_flux
+    flare_class, risk_level = classify_solar_flux(real_flux)
+    localization = locate_brightest_region(img) if risk_level in ["HIGH", "CRITICAL"] else NO_LOCALIZATION
+
+    return {
+        "predicted_log_flux": round(log_flux, 4),
+        "real_space_flux": real_flux,
+        "flare_class": flare_class,
+        "risk_level": risk_level,
+        "confidence_score": None,
+        "anomaly_localization": localization,
+    }
+
+# ─── 1. POST: PREDICT FLARE (MANUAL UPLOAD) ──────────────────────────────────
+@app.post("/api/v1/ai/flare-prediction", response_model=FlarePredictionResponse)
+async def predict_flare(file: UploadFile = File(...)):
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Uploaded file must be an image.")
+    return run_prediction(await file.read())
+
+# ─── 2. POST: PREDICT LIVE (NASA SOHO LATEST IMAGE) ──────────────────────────
+@app.post("/api/v1/ai/predict-live", response_model=FlarePredictionResponse)
+async def predict_live():
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(SOHO_LIVE_URL, timeout=10.0)
+            response.raise_for_status()
+        except Exception:
+            raise HTTPException(
+                status_code=502,
+                detail="Network issue: Cannot fetch the latest NASA SOHO image."
+            )
+    last_soho_fetch["time"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return run_prediction(response.content)
+
+# ─── 3. GET: HEALTH CHECK ────────────────────────────────────────────────────
+@app.get("/health")
+async def health_check():
+    return {
+        "status": "healthy" if model_error is None else "degraded",
+        "service": "flare-ai-api",
+        "model_loaded": model_error is None,
+        "model_error": model_error,
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sources": [{
+            "id": "soho_eit195",
+            "name": "NASA SOHO Sun image",
+            "refresh_seconds": None,  # fetched on each live prediction
+            "last_updated": last_soho_fetch["time"],
+            "ok": last_soho_fetch["time"] is not None,
+            "error": None,  # null time + null error = no live prediction run yet
+        }],
+    }
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)

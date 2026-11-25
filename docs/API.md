@@ -1,0 +1,235 @@
+# 4. Backend APIs
+
+All services are FastAPI with interactive docs at `/docs`. All responses are JSON. No auth.
+
+---
+
+## satellite-risk-api (`solar-sentinel-1`)
+
+Files: `main.py` (routes, satellite list), `fetcher.py` (NOAA X-ray flux), `processor.py` (risk scoring).
+
+TLEs come from CelesTrak's `active` group, cached for 2 h. CelesTrak returns **403 if the same IP downloads a group twice within 2 h**, which happens after every Render restart. The service then falls back to the bundled `tle_snapshot.txt` and retries after 2 h (never sooner: repeated requests after a 403 can get the IP blocked).
+
+From the TLEs it keeps ~1000 real satellites: well-known names first (ISS, HST, GOES, INSAT, GSAT, IRNSS…), then an even sample of each orbit class (up to 200 GEO, 100 MEO, 50 HEO, the rest LEO). The list is deterministic, so search results match the dashboard.
+
+On each `/api/helio-risk` call:
+
+1. NOAA X-ray flux and Kp are refreshed (cached 60 s).
+2. Every satellite is propagated with **SGP4** to the current time → lat / lng / alt.
+3. Orbit class from mean motion and eccentricity; age from the launch year in the international designator.
+4. Risk score (heuristic, 0–100) = orbit base (LEO 20, GEO 35, MEO/HEO 40) + X-ray class (C +8, M +20, X +30) + Kp (≥4 +6, ≥5 +15, ≥7 +25) + LEO over auroral zone |lat| ≥ 60° (+12) or South Atlantic Anomaly (+10) + age × 0.75 (max +15). The terms are returned in `risk_factors`.
+
+In quiet conditions almost nothing is CRITICAL. `curated_top_10` takes up to 4 CRITICAL + 3 WARNING + 3 NOMINAL and fills any gap with the highest remaining scores.
+
+### `GET /api/helio-risk`
+
+```json
+{
+  "metadata": {
+    "timestamp": "Live",
+    "flare_class": "C-Class (Small)",
+    "x_ray_flux": 2.1e-06,
+    "kp_index": 2.3, "kp_live": true,
+    "proton_flux": 0.1,
+    "global_alert": "ACTIVE",
+    "live": true,
+    "tle_source": "celestrak"
+  },
+  "curated_top_10": [ /* up to 4 CRITICAL + 3 WARNING + 3 NOMINAL */ ],
+  "all_satellites": [ /* ~1000 items */ ]
+}
+```
+
+`tle_source` is `celestrak`, `snapshot`, or `null` (no orbit data at all).
+
+Satellite object:
+
+```json
+{
+  "name": "ISS (ZARYA)", "norad_id": 25544, "orbit": "LEO",
+  "lat": 12.3456, "lng": -45.6789, "alt": 418,
+  "age": 28, "risk_score": 47.0,
+  "risk_factors": [
+    {"reason": "LEO baseline", "points": 20},
+    {"reason": "C-class X-ray flux", "points": 8},
+    {"reason": "Age 28 y (older hardware)", "points": 15}
+  ],
+  "ui_color": "#FFD700", "status": "WARNING",
+  "recommendation": "Link: REDUNDANT | Status: MONITOR",
+  "last_updated": "2026-11-20 12:00:00"
+}
+```
+
+Status thresholds: `> 75` CRITICAL, `> 45` WARNING, otherwise NOMINAL. Flare class from flux: `≥1e-4` X, `≥1e-5` M, `≥1e-6` C, else Quiet. `proton_flux` is a constant 0.1.
+
+### `GET /health`
+
+Two sources, same shape as magstorm's `/health` below: `xray_flux` (live or fallback value) and `celestrak_tle` (`ok: false` with an error when running on the snapshot).
+
+### `GET /api/search?name=<text>`
+
+Case-insensitive substring match on the in-memory list. Returns up to 15 satellite objects, with positions from the last `/api/helio-risk` call.
+
+---
+
+## magstorm-api (`solar-sentinel-v2`)
+
+File: `main.py`. Background tasks poll NOAA and cache the values in memory:
+
+- Every 60 s: `products/summary/solar-wind-speed.json` → solar wind speed, `products/summary/solar-wind-mag-field.json` → Bz, `products/noaa-planetary-k-index.json` → latest Kp
+- Every 5 min: `json/ovation_aurora_latest.json` → aurora forecast
+
+If a poll fails, the last values stay in use and `pipeline_status` becomes `USING_CACHE_FALLBACK`. Defaults before the first fetch: 450 km/s, Kp 2.5.
+
+> Fixed 2026-10-21: the old plasma URL returned 404, and the Kp parser didn't recognise NOAA's current `{"Kp": …}` format. Before this fix, speed and Kp were silently stuck at the defaults.
+
+### `GET /health`
+
+Per-source freshness, used by the sidebar "Live data" panel.
+
+```json
+{
+  "status": "healthy", "service": "magstorm-api", "time": "2026-10-21T13:08:21Z",
+  "pipeline_status": "HEALTHY", "ai_briefing_enabled": false,
+  "sources": [
+    { "id": "solar_wind", "name": "NOAA solar wind", "refresh_seconds": 60,
+      "last_updated": "2026-10-21T13:08:22Z", "ok": true, "error": null }
+    /* kp_index, aurora */
+  ]
+}
+```
+
+Source states: `ok: true` means fresh. `ok: false` with `error: null` means no fetch yet. `ok: false` with an error means failing; `last_updated` then holds the last success, if any.
+
+### `GET /api/v1/aurora`
+
+NOAA OVATION forecast, with cells below 10% probability dropped (about 3–10k points, ~10 KB gzipped).
+
+```json
+{
+  "observation_time": "2026-10-21T12:57:00Z", "forecast_time": "2026-10-21T14:02:00Z",
+  "min_probability": 10, "max_probability": 25,
+  "north_boundary_lat": 61, "south_boundary_lat": -48,
+  "points": [[9, 74, 10], [10, 74, 10]],
+  "last_updated": "2026-10-21T13:08:22Z"
+}
+```
+
+`points` are `[longitude -180..180, latitude, probability %]`. `north_boundary_lat` is the lowest northern latitude where aurora is likely. Returns 503 if NOAA hasn't answered yet.
+
+### `GET /api/v1/briefing`
+
+A plain-language summary of current conditions, cached for 1 hour (regenerated sooner if the storm level changes).
+
+```json
+{
+  "generated_at": "2026-10-21T13:08:29Z",
+  "source": "template", "model": null,
+  "level": "calm",
+  "headline": "Space weather is calm",
+  "summary": "Kp is 2.3 and the solar wind is blowing at 466 km/s. The Sun's X-ray output is B6.4.",
+  "bullets": ["Satellites: normal operations.", "Power grids: no geomagnetic risk.", "Radio & GPS: normal.", "Aurora: near the poles only (above about 61°N)."],
+  "inputs": { "kp_index": 2.3, "geomagnetic_scale": 0, "solar_wind_speed_km_s": 466.0, "bz_gsm_nt": -1.0,
+              "xray_flux_w_m2": 6.37e-07, "flare_class": "B6.4", "radio_blackout_scale": 0, "aurora_north_boundary_lat": 61 }
+}
+```
+
+- `level`, `headline` and `bullets` are always rule-based: NOAA G-scale from Kp, R-scale from X-ray flux, and the aurora boundary.
+- If `ANTHROPIC_API_KEY` is set, `summary` is written by Claude from the same `inputs` (`source: "ai"`, `model` set). On any AI failure it falls back to the template.
+- X-ray comes from `json/goes/primary/xrays-6-hour.json`, long band (`0.1-0.8nm`) only.
+
+### `GET /api/v1/infrastructure/impact?mode=live|simulation`
+
+`simulation` forces speed = 1200 km/s and Kp = 9.0 for demos.
+
+```json
+{
+  "timestamp": "2026-10-21T11:22:00Z",
+  "pipeline_status": "HEALTHY",
+  "simulation_active": false,
+  "live_telemetry": { "speed": "452.3 km/s", "kp_index": 2.7 },
+  "storm_metadata": {
+    "storm_class": "Nominal",
+    "severity_color": "#00FF00",
+    "eta_seconds": 3316,
+    "formatted_eta": "55 Min 16 Sec"
+  },
+  "grid_heatmap_triggers": [
+    { "lat": 28.7041, "lng": 77.1025, "region": "Northern Grid (Delhi NCR)", "alert_level": "GREEN", "value": 0.1 }
+    /* 14 nodes total */
+  ],
+  "automated_actions": ["All grids operational. National infrastructure systems nominal."],
+  "aviation_alerts": [
+    { "route_id": "IN-US-POLAR", "status": "NOMINAL", "action": "Proceed with planned flight path" }
+    /* 4 routes */
+  ]
+}
+```
+
+| Kp | `storm_class` | Grid table | Aviation |
+|---|---|---|---|
+| < 5 | Nominal | all GREEN | all NOMINAL |
+| 5 – 7 | G1-G2 (Moderate Storm) | northern/NE YELLOW | MONITOR |
+| ≥ 7 | G4-G5 (Catastrophic Storm) | northern/NE RED | 2 routes RE-ROUTED |
+
+`eta_seconds = 1,500,000 / speed` (L1 → Earth travel time).
+
+---
+
+## flare-ai-api (`solar-sentinel-v3`) — what the UI calls
+
+File: `main.py` + `solar_sentinel_cnn.pth` (34 MB, Git LFS — the deploy must fetch the real file, not the 133-byte pointer).
+
+**Model:** 3 conv blocks (32 → 64 → 128 channels, LeakyReLU 0.1, max-pool), then FC 32768 → 256 → 1 with dropout 0.3. Input is a **128×128 grayscale** image scaled to 0–1. The output is **log10 of X-ray flux**. No accuracy benchmark has been run yet.
+
+If the weights are missing or are an LFS pointer, the service still starts, `/health` reports `"status": "degraded"` with `model_error`, and the predict endpoints return **503** (never made-up results).
+
+### `POST /api/v1/ai/flare-prediction`
+
+Multipart form, field `file`, must be an image (400 otherwise, or if it can't be decoded). Runs the CNN, computes `real_space_flux = 10 ** prediction`, then classifies it: X ≥ 1e-4 → CRITICAL, M ≥ 1e-5 → HIGH, C ≥ 1e-6 → MEDIUM, else LOW.
+
+```json
+{
+  "predicted_log_flux": -5.1493,
+  "real_space_flux": 7.09e-06,
+  "flare_class": "C-Class (Minor Fluctuations)",
+  "risk_level": "MEDIUM",
+  "confidence_score": null,
+  "anomaly_localization": {
+    "quadrant": "None", "x_coordinate_percent": 0, "y_coordinate_percent": 0, "region_name": "Stable Matrix"
+  }
+}
+```
+
+- `confidence_score` is always `null`: the CNN is a regressor with no calibrated confidence. The frontend hides the confidence bar.
+- For HIGH / CRITICAL, `anomaly_localization` is the brightest spot on the solar disc (OpenCV, blurred, masked to the disc), e.g. `{"quadrant": "Top-Right", "x_coordinate_percent": 86, "y_coordinate_percent": 43, "region_name": "Brightest active region"}`. Otherwise it's the "None / Stable Matrix" placeholder above.
+- The frontend shows CRITICAL with the HIGH style; `flare_class` still says X-class.
+
+### `POST /api/v1/ai/predict-live`
+
+No body. Fetches `soho.nascom.nasa.gov/data/realtime/eit_195/1024/latest.jpg` (502 if that fails) and runs the same pipeline on it. SOHO's "latest" image is often several hours old.
+
+### `GET /health`
+
+`{"status": "healthy" | "degraded", "service": "flare-ai-api", "model_loaded": true, "model_error": null, "time": "...", "sources": [ … ]}`. The single source, `soho_eit195`, shows when the SOHO image was last downloaded, which only happens on a live prediction.
+
+---
+
+## flare-cnn-engine (superseded)
+
+The original standalone CNN service. Its model and inference now live in `flare-ai-api`; keep this folder only as a reference or delete it.
+
+---
+
+## External data sources
+
+| Source | URL | Used by |
+|---|---|---|
+| NOAA GOES X-ray flux (6 h, use `0.1-0.8nm` band) | `services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json` | satellite-risk, magstorm (briefing) |
+| NOAA solar wind speed (latest) | `services.swpc.noaa.gov/products/summary/solar-wind-speed.json` | magstorm |
+| NOAA solar wind magnetic field / Bz (latest) | `services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json` | magstorm |
+| NOAA OVATION aurora forecast | `services.swpc.noaa.gov/json/ovation_aurora_latest.json` | magstorm |
+| NOAA planetary Kp | `services.swpc.noaa.gov/products/noaa-planetary-k-index.json` | magstorm |
+| CelesTrak active satellites (TLE) | `celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle` | satellite-risk |
+| NOAA planetary Kp | (same as above) | satellite-risk (risk score) |
+| SOHO EIT 195 latest image | `soho.nascom.nasa.gov/data/realtime/eit_195/1024/latest.jpg` | flare-ai |

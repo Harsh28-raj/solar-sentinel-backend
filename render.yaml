@@ -1,0 +1,44 @@
+# Render Blueprint: creates all three SolarSentinel APIs from this one repo.
+# Render dashboard → New → Blueprint → pick this repo.
+services:
+  - type: web
+    name: solar-sentinel-satellite-api
+    runtime: python
+    plan: free
+    rootDir: satellite-risk-api
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+
+  - type: web
+    name: solar-sentinel-magstorm-api
+    runtime: python
+    plan: free
+    rootDir: magstorm-api
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      # Optional: AI-written briefing summary. Leave empty to use the rule-based template.
+      - key: ANTHROPIC_API_KEY
+        sync: false
+
+  - type: web
+    name: solar-sentinel-flare-api
+    runtime: python
+    plan: free
+    rootDir: flare-ai-api
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7

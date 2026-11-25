@@ -1,0 +1,187 @@
+import os
+import time
+import requests
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from datetime import datetime, timezone
+
+# Custom Modules
+from fetcher import fetch_nasa_solar_data
+from processor import parse_tle_text, make_satrec_entry, orbit_class, process_satellite_risk
+
+app = FastAPI(title="HelioStar Professional Engine")
+
+# CORS Setup
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+CELESTRAK_URL = "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle"
+SNAPSHOT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tle_snapshot.txt")
+# CelesTrak asks clients not to download the same group more than once every 2 hours
+TLE_REFRESH_SECONDS = 2 * 3600
+SPACE_WEATHER_REFRESH_SECONDS = 60
+MAX_SATELLITES = 1000
+
+# Well-known satellites always kept in the list (matched by name prefix in the TLE file)
+PRIORITY_PREFIXES = [
+    "ISS (ZARYA)", "HST", "CSS (TIANHE)", "GOES", "INSAT", "GSAT", "IRNSS", "NVS",
+    "CARTOSAT", "RISAT", "OCEANSAT", "RESOURCESAT", "EOS-", "NOAA", "METOP", "NAVSTAR",
+]
+# Orbit mix for the rest of the list, so GEO/MEO aren't drowned out by Starlink
+ORBIT_QUOTAS = {"GEO": 200, "MEO": 100, "HEO": 50}
+
+tle_cache = {"sats": [], "fetched_at": 0.0, "source": None, "error": None}
+space_weather_cache = {"data": None, "fetched_at": 0.0}
+master_satellites_list = []
+last_report = {"time": None, "flux_live": False}
+
+def evenly_spaced(items, count):
+    if count >= len(items):
+        return list(items)
+    step = len(items) / count
+    return [items[int(i * step)] for i in range(count)]
+
+def select_satellites(entries):
+    """Pick up to MAX_SATELLITES real satellites: priority names first, then an even
+    sample of each orbit class. Deterministic, so search results stay stable."""
+    priority = [e for e in entries if e["name"].startswith(tuple(PRIORITY_PREFIXES))][:150]
+    taken = {e["norad_id"] for e in priority}
+
+    buckets = {"LEO": [], "MEO": [], "GEO": [], "HEO": []}
+    for e in entries:
+        if e["norad_id"] not in taken:
+            buckets[orbit_class(e["satrec"])].append(e)
+
+    remaining = MAX_SATELLITES - len(priority)
+    chosen = []
+    for orbit, quota in ORBIT_QUOTAS.items():
+        chosen += evenly_spaced(buckets[orbit], min(quota, remaining - len(chosen)))
+    chosen += evenly_spaced(buckets["LEO"], remaining - len(chosen))
+    return priority + chosen
+
+def load_tles():
+    """Live CelesTrak TLEs, falling back to the bundled snapshot if CelesTrak is unreachable."""
+    try:
+        r = requests.get(CELESTRAK_URL, timeout=45)
+        # 403 here usually means "already downloaded in the last 2 h" (e.g. after a restart)
+        r.raise_for_status()
+        raw = parse_tle_text(r.text)
+        if len(raw) < 100:
+            raise ValueError(f"only {len(raw)} TLEs in CelesTrak response")
+        source, error = "celestrak", None
+    except Exception as e:
+        try:
+            with open(SNAPSHOT_PATH, encoding="utf-8") as f:
+                raw = parse_tle_text(f.read())
+            source, error = "snapshot", f"CelesTrak unavailable ({e}); using bundled snapshot"
+        except OSError:
+            raw, source, error = [], None, f"CelesTrak unavailable ({e}) and no snapshot file"
+
+    entries = []
+    for name, line1, line2 in raw:
+        try:
+            entries.append(make_satrec_entry(name, line1, line2))
+        except Exception:
+            continue
+
+    tle_cache.update(sats=select_satellites(entries), fetched_at=time.time(), source=source, error=error)
+    print(f"Loaded {len(tle_cache['sats'])} satellites from {source}")
+
+def get_tles():
+    # Retry no sooner than every 2 h even after a failure: CelesTrak may block IPs that keep asking
+    if not tle_cache["fetched_at"] or time.time() - tle_cache["fetched_at"] > TLE_REFRESH_SECONDS:
+        load_tles()
+    return tle_cache["sats"]
+
+def get_space_weather():
+    if space_weather_cache["data"] is None or time.time() - space_weather_cache["fetched_at"] > SPACE_WEATHER_REFRESH_SECONDS:
+        space_weather_cache.update(data=fetch_nasa_solar_data(), fetched_at=time.time())
+    return space_weather_cache["data"]
+
+def generate_full_report():
+    global master_satellites_list
+    solar_data = get_space_weather()
+    now = datetime.now(timezone.utc)
+
+    temp = []
+    for sat in get_tles():
+        sat_data = process_satellite_risk(sat, solar_data, now)
+        if sat_data is not None:
+            temp.append(sat_data)
+
+    master_satellites_list = temp
+    last_report["time"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    last_report["flux_live"] = solar_data["metadata"].get("live", False)
+    return solar_data
+
+@app.on_event("startup")
+async def startup_event():
+    generate_full_report()
+    print(f"Engine Ready: {len(master_satellites_list)} Satellites Loaded")
+
+@app.get("/api/helio-risk")
+def get_risk_dashboard():
+    """Up to 4 Red, 3 Yellow, 3 Green for the dashboard, topped up with the highest-risk rest"""
+    solar_data = generate_full_report()
+
+    by_risk = sorted(master_satellites_list, key=lambda s: s['risk_score'], reverse=True)
+    high_risk = [s for s in by_risk if s['risk_score'] > 75]
+    med_risk = [s for s in by_risk if 45 < s['risk_score'] <= 75]
+    low_risk = [s for s in by_risk if s['risk_score'] <= 45]
+
+    curated = high_risk[:4] + med_risk[:3] + low_risk[:3]
+    if len(curated) < 10:
+        picked = {s['norad_id'] for s in curated}
+        curated += [s for s in by_risk if s['norad_id'] not in picked][:10 - len(curated)]
+        curated.sort(key=lambda s: s['risk_score'], reverse=True)
+
+    return {
+        "metadata": {**solar_data["metadata"], "tle_source": tle_cache["source"]},
+        "curated_top_10": curated,
+        "all_satellites": master_satellites_list
+    }
+
+@app.get("/health")
+def health_check():
+    """Per-source freshness for the frontend status bar"""
+    tle_time = datetime.fromtimestamp(tle_cache["fetched_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") \
+        if tle_cache["fetched_at"] else None
+    return {
+        "status": "healthy",
+        "service": "satellite-risk-api",
+        "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sources": [
+            {
+                "id": "xray_flux",
+                "name": "NOAA GOES X-ray",
+                "refresh_seconds": SPACE_WEATHER_REFRESH_SECONDS,
+                "last_updated": last_report["time"] if last_report["flux_live"] else None,
+                "ok": last_report["flux_live"],
+                "error": None if last_report["flux_live"] else "Using fallback flux value",
+            },
+            {
+                "id": "celestrak_tle",
+                "name": "CelesTrak satellite orbits",
+                "refresh_seconds": TLE_REFRESH_SECONDS,
+                "last_updated": tle_time,
+                "ok": tle_cache["source"] == "celestrak",
+                "error": tle_cache["error"],
+            },
+        ],
+    }
+
+@app.get("/api/search")
+def search_satellite(name: str):
+    if not master_satellites_list:
+        generate_full_report()
+    query = name.upper().strip()
+    results = [s for s in master_satellites_list if query in s['name'].upper()]
+    return results[:15]
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
