@@ -26,6 +26,8 @@ All services are FastAPI, return JSON, and need no authentication. CORS is open 
 | MagStorm | GET | `/api/v1/infrastructure/impact?mode=live\|simulation` | Storm level, grid heatmap, aviation, actions |
 | | GET | `/api/v1/aurora` | NOAA OVATION aurora forecast |
 | | GET | `/api/v1/briefing` | Plain-language summary of current conditions |
+| | GET | `/api/v1/replay/events` | Storm Replay catalogue with peak stats |
+| | GET | `/api/v1/replay/{id}` | Hourly frames of an archived storm with computed impacts |
 | | GET | `/health` | Source freshness |
 | Flare AI | POST | `/api/v1/ai/predict-live` | CNN estimate on the latest NASA SDO image, plus NOAA's measured value |
 | | POST | `/api/v1/ai/flare-prediction` | CNN estimate on an uploaded image (multipart `file`) |
@@ -203,6 +205,34 @@ A plain-language summary of current conditions, cached for 1 hour (regenerated s
 
 ---
 
+### `GET /api/v1/replay/events`
+
+Catalogue of historic storms: `quebec-1989`, `halloween-2003`, `gannon-2024`.
+
+```json
+{ "events": [ { "id": "halloween-2003", "title": "Halloween Storms 2003", "subtitle": "...", "summary": "...",
+  "india_angle": "...", "stats": { "kp_max": 9.0, "dst_min_nT": -383, "flare_peak": "X17.2", "proton_max_pfu": 9650.0,
+  "speed_max_km_s": 1189.0, "bz_min_nT": -27.1, "hours": 96, "start": "2003-10-28T00:00:00Z", "end": "2003-10-31T23:00:00Z" } } ] }
+```
+
+### `GET /api/v1/replay/{id}`
+
+Event metadata, `sources`, `notes`, `milestones` (curated facts merged with milestones derived from the data, marked `"derived": true`) and hourly `frames`. Each frame holds the archived measurements and everything `compute_impact()` produces for them, exactly as in live mode:
+
+```json
+{
+  "t": "2003-10-29T07:00:00Z", "kp": 9.0, "speed_km_s": null, "bz_nT": 1.9, "dst_nT": -105,
+  "xray_flux_w_m2": 1.32e-05, "flare_class": "M1.3", "proton_10mev_pfu": 1230.0,
+  "g_scale": 5, "r_scale": 1, "s_scale": 3,
+  "storm_metadata": { "storm_class": "G4-G5 (Severe Storm)", "severity_color": "#8B0000", "eta_seconds": 0, "formatted_eta": "No L1 measurement" },
+  "grid_heatmap_triggers": [ ... ], "automated_actions": [ ... ], "aviation_alerts": [ ... ]
+}
+```
+
+`null` means the archive has no measurement for that hour (values are never interpolated). Data is built by `scripts/build_replay_data.py` from NASA OMNI2 and NOAA NCEI GOES archives. Returns 404 for an unknown id. Cached by browsers for 1 day.
+
+---
+
 ## Flare AI (`flare-ai-api`)
 
 File: `main.py` + `solar_sentinel_cnn.pth` (34 MB, committed as a normal file).
@@ -238,7 +268,7 @@ The upload endpoint returns the extra live-only fields below as `null`.
 
 ### `POST /api/v1/ai/predict-live`
 
-No body. Fetches `sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0094.jpg` (NASA SDO AIA 94 Å, refreshed about every 15 min; 502 if that fails), runs the same pipeline, and adds the image info and NOAA's measured value:
+No body. The CNN runs only when NASA has published a new image (checked at most every 2 min); otherwise the cached estimate is returned with NOAA's measured value refreshed. Fetches `sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0094.jpg` (NASA SDO AIA 94 Å, refreshed about every 15 min; 502 if that fails), runs the same pipeline, and adds the image info and NOAA's measured value:
 
 ```json
 {
@@ -260,7 +290,7 @@ No body. Fetches `sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_0094.jpg` (NAS
 
 ### `GET /health`
 
-`{"status": "healthy" | "degraded", "service": "flare-ai-api", "model_loaded": true, "model_error": null, "time": "...", "sources": [ … ]}`. The single source, `sdo_aia094`, shows when the SDO image was last downloaded, which only happens on a live prediction.
+`{"status": "healthy" | "degraded", "service": "flare-ai-api", "model_loaded": true, "model_error": null, "cache": "memory" | "redis", "time": "...", "sources": [ … ]}`. The single source, `sdo_aia094`, shows when the SDO image was last downloaded, which only happens on a live prediction.
 
 ---
 
