@@ -7,3 +7,4 @@ opencv-python-headless
 pydantic
 python-multipart
 httpx
+redis

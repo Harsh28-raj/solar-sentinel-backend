@@ -1,5 +1,7 @@
 import os
+import time
 import httpx
+import cache
 import numpy as np
 import cv2
 import torch
@@ -9,6 +11,7 @@ from email.utils import parsedate_to_datetime
 from typing import Optional
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 
 app = FastAPI(
@@ -34,6 +37,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+LIVE_CACHE_KEY = "predict_live"
+LIVE_RECHECK_SECONDS = 120  # how often to ask NASA whether a new image exists
 
 # ─── CNN MODEL (same architecture the weights were trained with) ─────────────
 class SolarSentinelCNN(nn.Module):
@@ -200,23 +207,44 @@ async def predict_flare(file: UploadFile = File(...)):
 # ─── 2. POST: PREDICT LIVE (NASA SDO LATEST IMAGE) ───────────────────────────
 @app.post("/api/v1/ai/predict-live", response_model=FlarePredictionResponse)
 async def predict_live():
+    """Runs the CNN only when NASA has published a new image (SDO updates ~every 15 min).
+    In between, the cached estimate is returned with NOAA's measured value refreshed."""
+    cached = cache.get(LIVE_CACHE_KEY)
+    if cached and time.time() - cached.get("_checked_at", 0) < LIVE_RECHECK_SECONDS:
+        return {k: v for k, v in cached.items() if not k.startswith("_")}
+
     async with httpx.AsyncClient() as client:
+        if cached:
+            try:
+                head = await client.head(LIVE_IMAGE_URL, timeout=5.0)
+                if head.status_code == 200 and image_time_from_headers(head.headers) == cached.get("image_time"):
+                    measured = await fetch_measured_flux(client)
+                    fresh = {**cached, **measured, "_checked_at": time.time()}
+                    cache.set(LIVE_CACHE_KEY, fresh, 30 * 60)
+                    return {k: v for k, v in fresh.items() if not k.startswith("_")}
+            except httpx.HTTPError:
+                pass  # fall through to a full download
+
         try:
             response = await client.get(LIVE_IMAGE_URL, timeout=10.0)
             response.raise_for_status()
         except Exception:
+            if cached:  # NASA briefly unreachable: serve the last estimate rather than fail
+                return {k: v for k, v in cached.items() if not k.startswith("_")}
             raise HTTPException(
                 status_code=502,
                 detail="Network issue: Cannot fetch the latest NASA SDO image."
             )
         measured = await fetch_measured_flux(client)
     last_image_fetch["time"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {
+    result = {
         **run_prediction(response.content),
         "image_source": LIVE_IMAGE_SOURCE,
         "image_time": image_time_from_headers(response.headers),
         **measured,
     }
+    cache.set(LIVE_CACHE_KEY, {**result, "_checked_at": time.time()}, 30 * 60)
+    return result
 
 # ─── 3. GET: HEALTH CHECK ────────────────────────────────────────────────────
 @app.get("/health")
@@ -226,6 +254,7 @@ async def health_check():
         "service": "flare-ai-api",
         "model_loaded": model_error is None,
         "model_error": model_error,
+        "cache": cache.backend(),
         "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": [{
             "id": "sdo_aia094",
