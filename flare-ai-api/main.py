@@ -2,6 +2,7 @@ import os
 import time
 import httpx
 import cache
+import solar_activity
 import numpy as np
 import cv2
 import torch
@@ -247,6 +248,16 @@ async def predict_live():
     return result
 
 # ─── 3. GET: HEALTH CHECK ────────────────────────────────────────────────────
+@app.get("/api/v1/solar/activity")
+async def get_solar_activity():
+    """Active regions placed on the latest NASA SDO sunspot image, with NOAA flare counts,
+    official flare probabilities, and the recent GOES flare list."""
+    try:
+        return await solar_activity.solar_activity()
+    except httpx.HTTPError as err:
+        raise HTTPException(status_code=502, detail=f"NOAA data unavailable: {err}") from err
+
+
 @app.get("/health")
 async def health_check():
     return {
