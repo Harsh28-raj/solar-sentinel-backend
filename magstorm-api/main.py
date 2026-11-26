@@ -216,21 +216,17 @@ async def startup_event():
     asyncio.create_task(track_space_weather_pipeline())
     asyncio.create_task(track_aurora_pipeline())
 
-@app.get("/api/v1/infrastructure/impact", response_model=MagStormShieldResponse)
-async def get_infrastructure_impact(mode: str = "live"):
-    if mode == "simulation":
-        speed = 1200.0
-        kp = 9.0
-        is_simulated = True
-    else:
-        speed = cached_space_weather_state["solar_wind_speed"]
-        kp = cached_space_weather_state["kp_index"]
-        is_simulated = False
+L1_DISTANCE_KM = 1_500_000  # Sun-Earth L1 to Earth
 
-    eta_seconds = int(1500000 / speed)
-    minutes = eta_seconds // 60
-    seconds = eta_seconds % 60
-    formatted_eta = f"{minutes} Min {seconds} Sec"
+
+def compute_impact(speed, kp):
+    """Storm class, grid heatmap, actions and aviation advisories for a given solar wind speed and Kp.
+    Shared by live mode, simulation mode and Storm Replay so all three use identical rules."""
+    if speed and speed > 0:
+        eta_seconds = int(L1_DISTANCE_KM / speed)
+        formatted_eta = f"{eta_seconds // 60} Min {eta_seconds % 60} Sec"
+    else:
+        eta_seconds, formatted_eta = 0, "No L1 measurement"
 
     if kp < 5.0:
         s_class = "Nominal"
@@ -329,19 +325,36 @@ async def get_infrastructure_impact(mode: str = "live"):
             ]
 
     return {
-        "timestamp": utc_now_iso(),
-        "pipeline_status": cached_space_weather_state["pipeline_status"],
-        "simulation_active": is_simulated,
-        "live_telemetry": {"speed": f"{speed} km/s", "kp_index": kp},
         "storm_metadata": {
             "storm_class": s_class,
             "severity_color": s_color,
             "eta_seconds": eta_seconds,
-            "formatted_eta": formatted_eta
+            "formatted_eta": formatted_eta,
         },
         "grid_heatmap_triggers": grid_triggers,
         "automated_actions": actions,
-        "aviation_alerts": aviation
+        "aviation_alerts": aviation,
+    }
+
+
+@app.get("/api/v1/infrastructure/impact", response_model=MagStormShieldResponse)
+async def get_infrastructure_impact(mode: str = "live"):
+    if mode == "simulation":
+        speed = 1200.0
+        kp = 9.0
+        is_simulated = True
+    else:
+        speed = cached_space_weather_state["solar_wind_speed"]
+        kp = cached_space_weather_state["kp_index"]
+        is_simulated = False
+
+    impact = compute_impact(speed, kp)
+    return {
+        "timestamp": utc_now_iso(),
+        "pipeline_status": cached_space_weather_state["pipeline_status"],
+        "simulation_active": is_simulated,
+        "live_telemetry": {"speed": f"{speed} km/s", "kp_index": kp},
+        **impact,
     }
 
 
@@ -517,3 +530,66 @@ async def get_briefing():
         if stale:
             cached_briefing = await generate_briefing()
     return {k: v for k, v in cached_briefing.items() if k != "generated_ts"}
+
+
+# ==========================================
+# STORM REPLAY: historic events through the same rules as live mode
+# ==========================================
+import replay  # noqa: E402  (kept next to the endpoints it serves)
+
+
+def s_scale(pfu):
+    if pfu is None:
+        return None
+    for threshold, scale in [(1e5, 5), (1e4, 4), (1e3, 3), (1e2, 2), (10, 1)]:
+        if pfu >= threshold:
+            return scale
+    return 0
+
+
+@app.get("/api/v1/replay/events")
+async def list_replay_events():
+    events = []
+    for event_id, meta in replay.EVENTS.items():
+        series = replay.load_series(event_id)
+        events.append({
+            "id": event_id,
+            "title": meta["title"],
+            "subtitle": meta["subtitle"],
+            "summary": meta["summary"],
+            "india_angle": meta["india_angle"],
+            "stats": replay.event_stats(series["frames"]),
+        })
+    return {"events": events}
+
+
+@app.get("/api/v1/replay/{event_id}")
+async def get_replay(event_id: str):
+    if event_id not in replay.EVENTS:
+        raise HTTPException(status_code=404, detail="Unknown replay event.")
+    meta = replay.EVENTS[event_id]
+    series = replay.load_series(event_id)
+    frames = []
+    for f in series["frames"]:
+        kp = f.get("kp")
+        impact = compute_impact(f.get("speed_km_s"), kp if kp is not None else 0.0)
+        frames.append({
+            **f,
+            "g_scale": geomagnetic_scale(kp) if kp is not None else None,
+            "r_scale": radio_blackout_scale(f["xray_flux_w_m2"]) if f.get("xray_flux_w_m2") else None,
+            "s_scale": s_scale(f.get("proton_10mev_pfu")),
+            **impact,
+        })
+    milestones = sorted(meta["milestones"] + replay.derived_milestones(series["frames"]), key=lambda m: m["t"])
+    return {
+        "id": event_id,
+        "title": meta["title"],
+        "subtitle": meta["subtitle"],
+        "summary": meta["summary"],
+        "india_angle": meta["india_angle"],
+        "stats": replay.event_stats(series["frames"]),
+        "sources": series["sources"],
+        "notes": series["notes"] + " Impacts are computed by SolarSentinel's live rules from the archived values.",
+        "milestones": milestones,
+        "frames": frames,
+    }
