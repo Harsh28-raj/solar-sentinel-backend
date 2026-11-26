@@ -11,3 +11,6 @@ env/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Replay builder download cache
+scripts/.replay_cache/

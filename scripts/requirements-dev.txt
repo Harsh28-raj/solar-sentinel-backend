@@ -1,0 +1,3 @@
+# Only needed to rebuild the Storm Replay datasets (scripts/build_replay_data.py)
+h5py
+numpy
