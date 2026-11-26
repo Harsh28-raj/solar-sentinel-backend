@@ -84,6 +84,23 @@ CelesTrak allows one download of a group per 2 h per IP. If `active` times out, 
 | 502 from `predict-live` | NASA SDO image fetch failed | Retry. SDO occasionally has gaps |
 | Frontend shows network errors for ~1 min | Cold start | Wait, or ping `/health` on all three before a demo |
 
+## Optional: Redis cache (faster after restarts)
+
+The flare and satellite APIs cache expensive results (the CNN estimate per NASA image, the computed satellite fleet). By default the cache lives in memory and is lost when a free-plan service sleeps. With Redis it survives restarts and is shared:
+
+1. Render dashboard → **New → Key Value** (free plan) → create it in the same region as the services.
+2. Copy its **Internal Key Value URL** (`redis://red-…:6379`).
+3. In **solar-sentinel-backend** (flare) and **solar-sentinel-backend-2** (satellite) → Environment → add `REDIS_URL` = that URL → Save (redeploys).
+4. Check `/health`: `"cache": "redis"`.
+
+If Redis is missing or unreachable the services keep working from memory (`"cache": "memory"`); a failed Redis is retried at most once a minute.
+
+| Endpoint | Cached for | Notes |
+|---|---|---|
+| `POST /api/v1/ai/predict-live` | until NASA publishes a new SDO image (checked every 2 min with a HEAD request) | NOAA's measured value is refreshed on every re-check; ~4 s → a few ms |
+| `GET /api/helio-risk` | 30 s | plus gzip: ~330 kB → ~25 kB |
+| MagStorm endpoints | browser `Cache-Control`: impact 15 s, briefing/aurora 120 s, replay 1 day | values refresh upstream every 60 s |
+
 ## Keeping the services awake
 
 The free plan sleeps a service after ~15 min idle. Two ways to keep them warm:

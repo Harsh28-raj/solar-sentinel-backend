@@ -23,6 +23,25 @@ app.add_middleware(
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
+# Browser/CDN caching per endpoint (seconds). Live values refresh every 60 s upstream.
+CACHE_SECONDS = {
+    "/api/v1/infrastructure/impact": 15,
+    "/api/v1/aurora": 120,
+    "/api/v1/briefing": 120,
+    "/api/v1/replay": 86400,  # archived data never changes
+}
+
+
+@app.middleware("http")
+async def cache_headers(request, call_next):
+    response = await call_next(request)
+    if request.method == "GET" and response.status_code == 200 and "cache-control" not in response.headers:
+        for prefix, seconds in CACHE_SECONDS.items():
+            if request.url.path.startswith(prefix):
+                response.headers["Cache-Control"] = f"public, max-age={seconds}"
+                break
+    return response
+
 class TelemetrySchema(BaseModel):
     speed: str
     kp_index: float
