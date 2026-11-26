@@ -2,8 +2,11 @@ import os
 import time
 import threading
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+
+import cache
 from datetime import datetime, timezone
 
 # Custom Modules
@@ -19,6 +22,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# The full fleet is ~370 kB of JSON; gzip cuts it to roughly a fifth
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+HELIO_CACHE_SECONDS = 30  # positions move, so keep this short
 
 CELESTRAK_URL = "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle"
 SNAPSHOT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tle_snapshot.txt")
@@ -140,8 +146,13 @@ async def startup_event():
     print(f"Engine Ready: {len(master_satellites_list)} Satellites Loaded")
 
 @app.get("/api/helio-risk")
-def get_risk_dashboard():
+def get_risk_dashboard(response: Response):
     """Up to 4 Red, 3 Yellow, 3 Green for the dashboard, topped up with the highest-risk rest"""
+    response.headers["Cache-Control"] = f"public, max-age={HELIO_CACHE_SECONDS}"
+    cached = cache.get("helio_risk")
+    if cached is not None:
+        return cached
+
     solar_data = generate_full_report()
 
     by_risk = sorted(master_satellites_list, key=lambda s: s['risk_score'], reverse=True)
@@ -155,11 +166,13 @@ def get_risk_dashboard():
         curated += [s for s in by_risk if s['norad_id'] not in picked][:10 - len(curated)]
         curated.sort(key=lambda s: s['risk_score'], reverse=True)
 
-    return {
+    result = {
         "metadata": {**solar_data["metadata"], "tle_source": tle_cache["source"]},
         "curated_top_10": curated,
         "all_satellites": master_satellites_list
     }
+    cache.set("helio_risk", result, HELIO_CACHE_SECONDS)
+    return result
 
 @app.get("/health")
 def health_check():
@@ -168,6 +181,7 @@ def health_check():
         if tle_cache["source"] == "celestrak" else None
     return {
         "status": "healthy",
+        "cache": cache.backend(),
         "service": "satellite-risk-api",
         "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": [

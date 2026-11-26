@@ -2,3 +2,4 @@ fastapi
 uvicorn
 requests
 sgp4
+redis
