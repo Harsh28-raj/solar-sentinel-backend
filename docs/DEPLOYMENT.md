@@ -84,6 +84,27 @@ CelesTrak allows one download of a group per 2 h per IP. If `active` times out, 
 | 502 from `predict-live` | NASA SDO image fetch failed | Retry. SDO occasionally has gaps |
 | Frontend shows network errors for ~1 min | Cold start | Wait, or ping `/health` on all three before a demo |
 
+## Keeping the services awake
+
+The free plan sleeps a service after ~15 min idle. Two ways to keep them warm:
+
+**Option A, from any computer:**
+
+```bash
+python scripts/keep_alive.py --until "2026-11-28 18:00"   # ping every 10 min, stop at that time
+python scripts/keep_alive.py --once                      # one round, e.g. from a cron job
+```
+
+**Option B, hosted pinger (no computer needed):** create a free monitor on [cron-job.org](https://cron-job.org) or [UptimeRobot](https://uptimerobot.com) for each URL below, every 10 minutes:
+
+```text
+https://solar-sentinel-backend.onrender.com/health
+https://solar-sentinel-backend-1.onrender.com/health
+https://solar-sentinel-backend-2.onrender.com/health
+```
+
+> **Free-hours limit:** Render gives **750 instance-hours per account per month**. Three services awake 24/7 need about 2,160 h, and Render suspends free services once the hours run out. Keep them awake only around demos (pause the monitors afterwards), or upgrade the services that must always be on.
+
 ## Before a demo
 
 ```bash
