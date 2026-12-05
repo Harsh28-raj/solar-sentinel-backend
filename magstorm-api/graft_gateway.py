@@ -249,3 +249,9 @@ def attach(app: FastAPI):
     @app.on_event("shutdown")
     async def close_client():
         await client.aclose()
+
+    # Graftcode Vision (module explorer and install commands) is served by the Gateway
+    # at its root. Registered last, so every REST route above still wins; only paths
+    # FastAPI does not know reach the Gateway, e.g. https://<service>/ opens Vision.
+    app.add_api_route("/", forward, methods=methods, include_in_schema=False)
+    app.add_api_route("/{rest:path}", forward, methods=methods, include_in_schema=False)
