@@ -13,6 +13,7 @@
   <img alt="Three.js" src="https://img.shields.io/badge/Three.js-3D-000000?logo=three.js&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-3_services-009688?logo=fastapi&logoColor=white">
   <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-CNN-ee4c2c?logo=pytorch&logoColor=white">
+  <img alt="Graftcode" src="https://img.shields.io/badge/Built_with-Graftcode-e11d74">
   <img alt="Groq" src="https://img.shields.io/badge/LLM-Groq-f55036">
   <img alt="ElevenLabs" src="https://img.shields.io/badge/Voice-ElevenLabs-000000">
   <img alt="Data" src="https://img.shields.io/badge/Data-NASA_·_NOAA_·_CelesTrak-22c55e">
@@ -25,6 +26,7 @@
 <p align="center">
   <a href="https://solar-sentinel-frontend.vercel.app">Live demo</a> ·
   <a href="#-see-it-in-action">Demo</a> ·
+  <a href="#-built-with-graftcode">Graftcode</a> ·
   <a href="#-architecture">Architecture</a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-the-science">The science</a> ·
@@ -53,8 +55,68 @@ SolarSentinel pulls those feeds together, computes the impact with transparent r
 | 🧠 | **AI flare estimate** | PyTorch CNN on NASA SDO AIA 94 Å images, always shown next to NOAA's measured class |
 | ⏪ | **Storm Replay** | Replays the 1989 Québec, 2003 Halloween and 2024 "Gannon" storms hour by hour from archived data |
 | 🔬 | **Mission Science** | Animated Sun → L1 → Earth scene and every calculation with live values and charts |
+| 🔌 | **Graftcode, no API layer** | React, the Node.js chatbot and AI agents (MCP) call the Python storm methods directly |
 | 💬 | **Ask Sentinel** | Groq-powered assistant that answers only from live data, with six layers of prompt-injection guardrails |
 | 🔔 | **Alerts + voice** | Storm, flare and radiation alerts as toasts and browser notifications; ElevenLabs spoken briefings |
+
+## 🔌 Built with Graftcode
+
+SolarSentinel's space-weather logic is written once, in Python, as plain typed methods on a `SpaceWeather` class. [Graftcode](https://graftcode.com) makes those methods callable from everywhere else **without writing a REST endpoint, DTO or client for them**:
+
+| Caller | Language | How it calls the Python methods |
+|---|---|---|
+| **React app** (browser) | JavaScript | `SpaceWeather.getDailyBriefing()` from the generated npm package, over one WebSocket. Shown as *"Live from the Python backend via Graftcode"* on the Today page |
+| **Ask Sentinel** (`/api/chat` on Vercel) | Node.js | `getStormImpact('live')` and `getDailyBriefing()` ground every answer. This is **cross-language, backend to backend**: Node.js calls Python |
+| **AI agents** (Claude, Cursor, any MCP client) | MCP | All 7 methods are MCP tools at `https://solar-sentinel-backend-1.onrender.com/mcp` |
+
+```mermaid
+flowchart LR
+    subgraph Vercel["🖥️ Vercel"]
+        SPA["React app<br/>@graft/pypi-space-weather"]
+        CHAT["/api/chat (Node.js)<br/>@graft/pypi-space-weather"]
+    end
+    AGENT["🤖 AI agent<br/>Claude · Cursor"]
+    subgraph Render["⚙️ magstorm-api · one Render service, one URL"]
+        FA["FastAPI<br/>REST + forwards /ws, /mcp"]
+        GG["Graftcode Gateway (gg)<br/>internal port"]
+        SW["SpaceWeather (Python)<br/>graft_module/space_weather.py"]
+        RU["rules.py<br/>shared storm rules"]
+    end
+    SPA -- "wss /ws" --> FA
+    CHAT -- "wss /ws" --> FA
+    AGENT -- "https /mcp" --> FA
+    FA --> GG --> SW --> RU
+    FA -- "REST endpoints" --> RU
+```
+
+**The exposed methods** (`magstorm-api/graft_module/space_weather.py`): `get_live_conditions`, `get_storm_impact(mode)`, `assess_custom_storm(solar_wind_speed_km_s, kp_index)` (what-if analysis), `get_daily_briefing`, `get_aurora_outlook`, `list_historic_storms`, `get_historic_storm_timeline(event_id)`. Each returns a JSON string.
+
+**How it runs with no extra deployment.** Render gives a web service one public port, and FastAPI owns it. On startup, `graft_gateway.py` downloads the pinned Gateway (`gg` v1.5.2), starts it on an internal port and forwards `/ws` (Graft calls) and `/mcp` (MCP) to it. REST keeps working on the same URL, and a push to `main` redeploys both. The Gateway embeds the system Python rather than the service's virtualenv, so the exposed module uses the standard library only and shares its rules with the REST API through `rules.py`.
+
+**Fail-safe.** Every Graftcode call in the frontend and the chatbot falls back to the REST API, so a page never breaks if the Gateway is restarting. `GET /graftcode` on the backend reports the Gateway's state and recent log, with secrets redacted.
+
+**Secrets.** The Graftcode project key is set only as the `GC_PROJECT_KEY` environment variable on Render. It is never in either repository. The frontend's `.npmrc` contains only the project's package-registry address, which identifies the project but grants nothing.
+
+<details>
+<summary>Try it yourself</summary>
+
+**From Node.js** (Node 18+):
+
+```bash
+npm install --registry https://grft.dev/01a2448a-562a-7d4f-a96f-e955717086d5__graftcode @graft/pypi-space-weather@1.0.0
+```
+
+```js
+import { GraftConfig, SpaceWeather } from '@graft/pypi-space-weather'
+GraftConfig.host = 'wss://solar-sentinel-backend-1.onrender.com/ws'
+const impact = JSON.parse(await SpaceWeather.assessCustomStorm(900, 7.3))
+console.log(impact.storm_metadata) // G3 (Strong Storm), CME arrival in ~28 min
+```
+
+**From an AI agent:** add `https://solar-sentinel-backend-1.onrender.com/mcp` as an MCP server. Cursor: `{"mcpServers": {"solar-sentinel": {"url": "https://solar-sentinel-backend-1.onrender.com/mcp"}}}`. Claude Desktop: `npx -y mcp-remote https://solar-sentinel-backend-1.onrender.com/mcp`. Then ask *"What would a Kp 8 storm do to India's grid?"*
+
+The free Render plan sleeps after 15 minutes idle, so the first call can take about a minute.
+</details>
 
 ## 🎬 See it in action
 
@@ -212,11 +274,13 @@ Three independent FastAPI services, each deployed as its own Render web service.
 | **magstorm-api** | `solar-sentinel-backend-1.onrender.com` | `GET /api/v1/infrastructure/impact` · `/briefing` · `/aurora` · `/replay/events` · `/replay/{id}` |
 | **satellite-risk-api** | `solar-sentinel-backend-2.onrender.com` | `GET /api/helio-risk` · `GET /api/search?name=` |
 
-Every service also serves OpenAPI docs at `/docs` and a per-source health report at `/health`.
+Every service also serves OpenAPI docs at `/docs` and a per-source health report at `/health`. **magstorm-api** also serves Graftcode on the same URL: `wss://…/ws` for Graft calls, `/mcp` for AI agents, `/graftcode` for Gateway status.
 
 ```text
 ├── flare-ai-api/        # CNN inference, SDO fetch, NOAA measured value, active regions on the Sun
-├── magstorm-api/        # NOAA pollers, storm rules (compute_impact), briefing, aurora, Storm Replay
+├── magstorm-api/        # NOAA pollers, storm rules (rules.py), briefing, aurora, Storm Replay
+│   ├── graft_module/    # SpaceWeather class exposed through Graftcode (frontend, Node.js, MCP)
+│   ├── graft_gateway.py # starts the Graftcode Gateway and forwards /ws and /mcp to it
 │   └── replay_data/     # archived storms (1989, 2003, 2024), built from NASA OMNI2 + NOAA NCEI
 ├── satellite-risk-api/  # CelesTrak TLEs + SGP4, NOAA X-ray/Kp/protons, risk score
 ├── scripts/             # build_replay_data.py, keep_alive.py
@@ -240,6 +304,8 @@ uvicorn main:app --reload --port 8000      # then open http://localhost:8000/doc
 | Optional variable | Service | Purpose |
 |---|---|---|
 | `REDIS_URL` | flare, satellite | Shared cache that survives restarts (falls back to memory) |
+| `GC_PROJECT_KEY` | magstorm | Graftcode project key from [portal.graftcode.com](https://portal.graftcode.com). Turns the Gateway on. **Secret:** set it in Render → Environment, never in the repo |
+| `GRAFT_ENABLED` | magstorm | `0` turns the Gateway off and leaves REST only |
 
 **Deploy:** Render → New → Blueprint → this repo. Every push to `main` redeploys. Run `python scripts/keep_alive.py --until "YYYY-MM-DD HH:MM"` around demos (the free plan sleeps after 15 min idle).
 

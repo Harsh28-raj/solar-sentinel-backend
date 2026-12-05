@@ -6,7 +6,6 @@ internal port, and forwards Graftcode traffic to it:
 
     wss://<service>/ws      -> Graft calls from the frontend and other backends
     https://<service>/mcp   -> MCP tools for AI agents
-    https://<service>/GV    -> Graftcode Vision (generated packages and docs)
     https://<service>/status
 
 The REST API is unchanged. Nothing extra to deploy: a git push redeploys both.
@@ -220,26 +219,8 @@ def attach(app: FastAPI):
     async def forward(request: Request):
         return await _proxy_http(request, client)
 
-    async def forward_vision(request: Request):
-        return await _proxy_http(request, client, HTTP_PORT)  # Vision has its own port
-
     for path in ("/mcp", "/mcp/{rest:path}", "/status"):
         app.add_api_route(path, forward, methods=methods, include_in_schema=False)
-    for path in ("/GV", "/GV/{rest:path}"):
-        app.add_api_route(path, forward_vision, methods=methods, include_in_schema=False)
-
-    @app.get("/graftcode/probe", include_in_schema=False)
-    async def probe():
-        """Which paths answer on the Gateway's internal ports (status, type, first bytes)."""
-        found = {}
-        for port in (WS_PORT, HTTP_PORT):
-            for path in ("/", "/GV", "/GV/", "/status", "/vision", "/index.html", "/api", "/ugm", "/GV/api/ugm"):
-                try:
-                    r = await client.get(f"http://127.0.0.1:{port}{path}", timeout=5.0)
-                    found[f"{port}{path}"] = [r.status_code, r.headers.get("content-type"), r.text[:160]]
-                except httpx.HTTPError as e:
-                    found[f"{port}{path}"] = repr(e)[:80]
-        return found
 
     @app.websocket("/ws")
     async def graft_ws(websocket: WebSocket):
@@ -255,7 +236,7 @@ def attach(app: FastAPI):
             "version": GG_VERSION,
             "gateway_name": GATEWAY_NAME,
             "module": "space-weather",
-            "endpoints": {"graft_websocket": "/ws", "mcp": "/mcp", "vision": "/GV", "status": "/status"},
+            "endpoints": {"graft_websocket": "/ws", "mcp": "/mcp", "status": "/status"},
         }
 
     @app.on_event("startup")
