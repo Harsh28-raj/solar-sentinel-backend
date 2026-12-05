@@ -144,9 +144,9 @@ def _run_forever():
         delay = min(delay * 2, 300)
 
 
-async def _proxy_http(request: Request, client: httpx.AsyncClient):
+async def _proxy_http(request: Request, client: httpx.AsyncClient, port: int = WS_PORT):
     headers = {k: v for k, v in request.headers.items() if k.lower() not in _DROP_REQUEST}
-    url = httpx.URL(f"http://{UPSTREAM}{request.url.path}", query=request.url.query.encode())
+    url = httpx.URL(f"http://127.0.0.1:{port}{request.url.path}", query=request.url.query.encode())
     try:
         upstream = await client.send(
             client.build_request(request.method, url, headers=headers, content=await request.body()),
@@ -220,8 +220,26 @@ def attach(app: FastAPI):
     async def forward(request: Request):
         return await _proxy_http(request, client)
 
-    for path in ("/mcp", "/mcp/{rest:path}", "/GV", "/GV/{rest:path}", "/status"):
+    async def forward_vision(request: Request):
+        return await _proxy_http(request, client, HTTP_PORT)  # Vision has its own port
+
+    for path in ("/mcp", "/mcp/{rest:path}", "/status"):
         app.add_api_route(path, forward, methods=methods, include_in_schema=False)
+    for path in ("/GV", "/GV/{rest:path}"):
+        app.add_api_route(path, forward_vision, methods=methods, include_in_schema=False)
+
+    @app.get("/graftcode/probe", include_in_schema=False)
+    async def probe():
+        """Which paths answer on the Gateway's internal ports (status, type, first bytes)."""
+        found = {}
+        for port in (WS_PORT, HTTP_PORT):
+            for path in ("/", "/GV", "/GV/", "/status", "/vision", "/index.html", "/api", "/ugm", "/GV/api/ugm"):
+                try:
+                    r = await client.get(f"http://127.0.0.1:{port}{path}", timeout=5.0)
+                    found[f"{port}{path}"] = [r.status_code, r.headers.get("content-type"), r.text[:160]]
+                except httpx.HTTPError as e:
+                    found[f"{port}{path}"] = repr(e)[:80]
+        return found
 
     @app.websocket("/ws")
     async def graft_ws(websocket: WebSocket):
