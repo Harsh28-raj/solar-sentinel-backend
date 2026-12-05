@@ -98,115 +98,161 @@ def _flare(flux):
     }
 
 
-class SpaceWeather:
-    """Live space weather and its impact on India's power grid, aviation and satellites."""
+def _get_live_conditions() -> dict:
+    """Current NOAA readings: Kp index, solar wind speed, Bz, X-ray flux and the NOAA G and R scales."""
+    _refresh_live()
+    return {
+        "timestamp": rules.utc_now_iso(),
+        "pipeline_status": _live["pipeline_status"],
+        "kp_index": _live["kp_index"],
+        "geomagnetic_scale": rules.geomagnetic_scale(_live["kp_index"]),
+        "solar_wind_speed_km_s": _live["solar_wind_speed"],
+        "bz_gsm_nt": _live["bz_gsm"],
+        **_flare(_live["xray_flux"]),
+        "last_successful_fetch": _live["last_successful_fetch"],
+    }
 
-    @staticmethod
-    def get_live_conditions() -> dict:
-        """Current NOAA readings: Kp index, solar wind speed, Bz, X-ray flux and the NOAA G and R scales."""
+
+def _get_storm_impact(mode: str) -> dict:
+    """Storm class, CME arrival time, India grid heatmap (14 nodes), grid actions and aviation advisories.
+    mode is "live" for current NOAA data or "simulation" for a Kp 9 extreme storm."""
+    if mode == "simulation":
+        speed, kp, simulated = 1200.0, 9.0, True
+    else:
         _refresh_live()
-        return {
-            "timestamp": rules.utc_now_iso(),
-            "pipeline_status": _live["pipeline_status"],
-            "kp_index": _live["kp_index"],
-            "geomagnetic_scale": rules.geomagnetic_scale(_live["kp_index"]),
-            "solar_wind_speed_km_s": _live["solar_wind_speed"],
-            "bz_gsm_nt": _live["bz_gsm"],
-            **_flare(_live["xray_flux"]),
-            "last_successful_fetch": _live["last_successful_fetch"],
-        }
+        speed, kp, simulated = _live["solar_wind_speed"], _live["kp_index"], False
+    return {
+        "timestamp": rules.utc_now_iso(),
+        "pipeline_status": _live["pipeline_status"],
+        "simulation_active": simulated,
+        "live_telemetry": {"speed": f"{speed} km/s", "kp_index": kp},
+        **rules.compute_impact(speed, kp),
+    }
 
-    @staticmethod
-    def get_storm_impact(mode: str) -> dict:
-        """Storm class, CME arrival time, India grid heatmap (14 nodes), grid actions and aviation advisories.
-        mode is "live" for current NOAA data or "simulation" for a Kp 9 extreme storm."""
-        if mode == "simulation":
-            speed, kp, simulated = 1200.0, 9.0, True
-        else:
-            _refresh_live()
-            speed, kp, simulated = _live["solar_wind_speed"], _live["kp_index"], False
-        return {
-            "timestamp": rules.utc_now_iso(),
-            "pipeline_status": _live["pipeline_status"],
-            "simulation_active": simulated,
-            "live_telemetry": {"speed": f"{speed} km/s", "kp_index": kp},
-            **rules.compute_impact(speed, kp),
-        }
 
-    @staticmethod
-    def assess_custom_storm(solar_wind_speed_km_s: float, kp_index: float) -> dict:
-        """What-if analysis: grid, aviation and CME arrival impact for any solar wind speed (km/s) and Kp (0-9)."""
-        kp = max(0.0, min(9.0, float(kp_index)))
-        return {
-            "inputs": {"solar_wind_speed_km_s": solar_wind_speed_km_s, "kp_index": kp},
-            "geomagnetic_scale": rules.geomagnetic_scale(kp),
-            **rules.compute_impact(float(solar_wind_speed_km_s), kp),
-        }
+def _assess_custom_storm(solar_wind_speed_km_s: float, kp_index: float) -> dict:
+    """What-if analysis: grid, aviation and CME arrival impact for any solar wind speed (km/s) and Kp (0-9)."""
+    kp = max(0.0, min(9.0, float(kp_index)))
+    return {
+        "inputs": {"solar_wind_speed_km_s": solar_wind_speed_km_s, "kp_index": kp},
+        "geomagnetic_scale": rules.geomagnetic_scale(kp),
+        **rules.compute_impact(float(solar_wind_speed_km_s), kp),
+    }
 
-    @staticmethod
-    def get_daily_briefing() -> dict:
-        """Plain-language briefing: headline, summary and what it means for satellites, grids, radio/GPS and aurora."""
-        _refresh_live()
-        _refresh_aurora()
-        aurora = _aurora["data"]
-        inputs = {
-            "kp_index": _live["kp_index"],
-            "geomagnetic_scale": rules.geomagnetic_scale(_live["kp_index"]),
-            "solar_wind_speed_km_s": _live["solar_wind_speed"],
-            "bz_gsm_nt": _live["bz_gsm"],
-            **_flare(_live["xray_flux"]),
-            "aurora_north_boundary_lat": aurora["north_boundary_lat"] if aurora else None,
-        }
-        return {
-            "generated_at": rules.utc_now_iso(),
-            "source": "template",
-            **rules.build_template_briefing(inputs),
-            "inputs": inputs,
-        }
 
-    @staticmethod
-    def get_aurora_outlook() -> dict:
-        """NOAA OVATION aurora forecast summary: how far south (north boundary latitude) aurora is visible, and peak probability."""
-        _refresh_aurora()
-        aurora = _aurora["data"]
-        if aurora is None:
-            return {"available": False}
-        edge = aurora["north_boundary_lat"]
-        return {
-            "available": True,
-            **{k: v for k, v in aurora.items() if k not in ("points", "point_format")},
-            "visible_from_ladakh": edge is not None and edge <= 35,
-        }
+def _get_daily_briefing() -> dict:
+    """Plain-language briefing: headline, summary and what it means for satellites, grids, radio/GPS and aurora."""
+    _refresh_live()
+    _refresh_aurora()
+    aurora = _aurora["data"]
+    inputs = {
+        "kp_index": _live["kp_index"],
+        "geomagnetic_scale": rules.geomagnetic_scale(_live["kp_index"]),
+        "solar_wind_speed_km_s": _live["solar_wind_speed"],
+        "bz_gsm_nt": _live["bz_gsm"],
+        **_flare(_live["xray_flux"]),
+        "aurora_north_boundary_lat": aurora["north_boundary_lat"] if aurora else None,
+    }
+    return {
+        "generated_at": rules.utc_now_iso(),
+        "source": "template",
+        **rules.build_template_briefing(inputs),
+        "inputs": inputs,
+    }
 
-    @staticmethod
-    def list_historic_storms() -> list:
-        """Historic storms available for replay (Québec 1989, Halloween 2003, Gannon 2024) with peak statistics."""
-        events = []
-        for event_id, meta in replay.EVENTS.items():
-            series = replay.load_series(event_id)
-            events.append({
-                "id": event_id,
-                "title": meta["title"],
-                "subtitle": meta["subtitle"],
-                "summary": meta["summary"],
-                "india_angle": meta["india_angle"],
-                "stats": replay.event_stats(series["frames"]),
-            })
-        return events
 
-    @staticmethod
-    def get_historic_storm_timeline(event_id: str) -> dict:
-        """Milestones and peak statistics of one historic storm. event_id comes from list_historic_storms."""
-        if event_id not in replay.EVENTS:
-            return {"error": f"Unknown event '{event_id}'.", "known_events": list(replay.EVENTS)}
-        meta = replay.EVENTS[event_id]
+def _get_aurora_outlook() -> dict:
+    """NOAA OVATION aurora forecast summary: how far south (north boundary latitude) aurora is visible, and peak probability."""
+    _refresh_aurora()
+    aurora = _aurora["data"]
+    if aurora is None:
+        return {"available": False}
+    edge = aurora["north_boundary_lat"]
+    return {
+        "available": True,
+        **{k: v for k, v in aurora.items() if k not in ("points", "point_format")},
+        "visible_from_ladakh": edge is not None and edge <= 35,
+    }
+
+
+def _list_historic_storms() -> list:
+    """Historic storms available for replay (Québec 1989, Halloween 2003, Gannon 2024) with peak statistics."""
+    events = []
+    for event_id, meta in replay.EVENTS.items():
         series = replay.load_series(event_id)
-        milestones = sorted(meta["milestones"] + replay.derived_milestones(series["frames"]), key=lambda m: m["t"])
-        return {
+        events.append({
             "id": event_id,
             "title": meta["title"],
+            "subtitle": meta["subtitle"],
             "summary": meta["summary"],
+            "india_angle": meta["india_angle"],
             "stats": replay.event_stats(series["frames"]),
-            "milestones": milestones,
-            "sources": series["sources"],
-        }
+        })
+    return events
+
+
+def _get_historic_storm_timeline(event_id: str) -> dict:
+    """Milestones and peak statistics of one historic storm. event_id comes from list_historic_storms."""
+    if event_id not in replay.EVENTS:
+        return {"error": f"Unknown event '{event_id}'.", "known_events": list(replay.EVENTS)}
+    meta = replay.EVENTS[event_id]
+    series = replay.load_series(event_id)
+    milestones = sorted(meta["milestones"] + replay.derived_milestones(series["frames"]), key=lambda m: m["t"])
+    return {
+        "id": event_id,
+        "title": meta["title"],
+        "summary": meta["summary"],
+        "stats": replay.event_stats(series["frames"]),
+        "milestones": milestones,
+        "sources": series["sources"],
+    }
+
+
+class SpaceWeather:
+    """Live space weather and its impact on India's power grid, aviation and satellites.
+
+    Every method returns a JSON string (Graftcode passes strings to every language).
+    """
+
+    @staticmethod
+    def get_live_conditions() -> str:
+        """Current NOAA readings: Kp index, solar wind speed, Bz, X-ray flux and the NOAA G and R scales.
+        Returns a JSON string."""
+        return json.dumps(_get_live_conditions())
+
+    @staticmethod
+    def get_storm_impact(mode: str) -> str:
+        """Storm class, CME arrival time, India grid heatmap (14 nodes), grid actions and aviation advisories.
+        mode is "live" for current NOAA data or "simulation" for a Kp 9 extreme storm.
+        Returns a JSON string."""
+        return json.dumps(_get_storm_impact(mode))
+
+    @staticmethod
+    def assess_custom_storm(solar_wind_speed_km_s: float, kp_index: float) -> str:
+        """What-if analysis: grid, aviation and CME arrival impact for any solar wind speed (km/s) and Kp (0-9).
+        Returns a JSON string."""
+        return json.dumps(_assess_custom_storm(solar_wind_speed_km_s, kp_index))
+
+    @staticmethod
+    def get_daily_briefing() -> str:
+        """Plain-language briefing: headline, summary and what it means for satellites, grids, radio/GPS and aurora.
+        Returns a JSON string."""
+        return json.dumps(_get_daily_briefing())
+
+    @staticmethod
+    def get_aurora_outlook() -> str:
+        """NOAA OVATION aurora forecast summary: how far south (north boundary latitude) aurora is visible, and peak probability.
+        Returns a JSON string."""
+        return json.dumps(_get_aurora_outlook())
+
+    @staticmethod
+    def list_historic_storms() -> str:
+        """Historic storms available for replay (Québec 1989, Halloween 2003, Gannon 2024) with peak statistics.
+        Returns a JSON string."""
+        return json.dumps(_list_historic_storms())
+
+    @staticmethod
+    def get_historic_storm_timeline(event_id: str) -> str:
+        """Milestones and peak statistics of one historic storm. event_id comes from list_historic_storms.
+        Returns a JSON string."""
+        return json.dumps(_get_historic_storm_timeline(event_id))
