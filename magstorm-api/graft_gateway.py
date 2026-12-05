@@ -18,6 +18,8 @@ Environment:
     GG_PATH          Use an existing `gg` binary instead of downloading one (local dev).
 """
 import asyncio
+import collections
+import re
 import os
 import platform
 import subprocess
@@ -46,6 +48,18 @@ _DROP_REQUEST = {"host", "connection", "keep-alive", "transfer-encoding", "upgra
 _DROP_RESPONSE = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"}
 
 state = {"status": "disabled", "detail": None, "started_at": None}
+_recent = collections.deque(maxlen=60)  # last Gateway log lines, shown on /graftcode
+_ANSI = re.compile(r"\[[0-9;]*m")
+_TOKEN = re.compile(r"eyJ[\w-]+(\.[\w-]+)*")
+
+
+def _redact(line):
+    """Strip colour codes and anything that could be the project key."""
+    line = _ANSI.sub("", line).rstrip()
+    key = os.environ.get("GC_PROJECT_KEY")
+    if key:
+        line = line.replace(key, "[GC_PROJECT_KEY]")
+    return _TOKEN.sub("[token]", line)
 
 
 def _log(message):
@@ -118,7 +132,9 @@ def _run_forever():
             )
             state["status"], state["started_at"] = "running", time.time()
             for line in proc.stdout:
-                print(f"[gg] {line.rstrip()}", flush=True)
+                line = _redact(line)
+                _recent.append(line)
+                print(f"[gg] {line}", flush=True)
             code = proc.wait()
             state["status"], state["detail"] = "exited", f"exit code {code}"
             _log(f"Gateway exited with code {code}; restarting in {delay}s")
@@ -218,6 +234,7 @@ def attach(app: FastAPI):
         return {
             "gateway": state["status"],
             "detail": state["detail"],
+            "recent_log": list(_recent),
             "version": GG_VERSION,
             "gateway_name": GATEWAY_NAME,
             "module": "space-weather",
