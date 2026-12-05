@@ -49,7 +49,7 @@ _DROP_RESPONSE = {"connection", "keep-alive", "transfer-encoding", "content-leng
 
 state = {"status": "disabled", "detail": None, "started_at": None}
 _recent = collections.deque(maxlen=60)  # last Gateway log lines, shown on /graftcode
-_ANSI = re.compile(r"\[[0-9;]*m")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _TOKEN = re.compile(r"eyJ[\w-]+(\.[\w-]+)*")
 
 
@@ -114,10 +114,9 @@ def _run_forever():
     env = dict(os.environ)
     # Let the Gateway's Python runtime find this service's interpreter and packages.
     env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
-    # gg embeds Python itself and does not see this venv, so hand it the venv's packages.
-    import site
-    paths = [str(MODULE_DIR.parent), *site.getsitepackages(), env.get("PYTHONPATH")]
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
+    # gg embeds the *system* Python (3.11 on Render), not this venv's 3.12, so the
+    # module uses the standard library only; it just needs rules.py and replay.py.
+    env["PYTHONPATH"] = str(MODULE_DIR.parent)
     _log(f"service Python {platform.python_version()} at {sys.executable}")
     env.setdefault("PYTHONUNBUFFERED", "1")
     delay = 5

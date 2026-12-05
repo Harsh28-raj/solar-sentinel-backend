@@ -6,62 +6,96 @@ method below becomes callable, with no REST endpoint written for it, from:
   - other backends in any language (generated npm / pip packages)
   - AI agents, as MCP tools at <service-url>/mcp
 
-The Gateway process does not share memory with the FastAPI app, so this module
-keeps its own short-lived cache. The space-weather rules come straight from
-main.py, so REST and Graftcode return identical results.
+Standard library only: the Gateway embeds the system Python, which cannot load
+the service's compiled packages (FastAPI, pydantic). The rules themselves come
+from rules.py, shared with the REST API, so both return identical results.
 """
-import asyncio
+import json
 import os
 import sys
 import threading
 import time
+import urllib.request
 
-import httpx
-
-# main.py and replay.py live one folder up.
+# rules.py and replay.py live one folder up.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import main  # noqa: E402
 import replay  # noqa: E402
+import rules  # noqa: E402
 
 LIVE_TTL_SECONDS = 60
 AURORA_TTL_SECONDS = 300
 
 _lock = threading.Lock()
-_live = {"at": 0.0, "xray_flux": None}
+_live = {
+    "at": 0.0,
+    "solar_wind_speed": 450.0,  # same fallbacks as the REST API
+    "kp_index": 2.5,
+    "bz_gsm": None,
+    "xray_flux": None,
+    "pipeline_status": "STARTING",
+    "last_successful_fetch": None,
+}
 _aurora = {"at": 0.0, "data": None}
 
 
-def _refresh_live() -> None:
+def _get_json(url, timeout=8.0):
+    request = urllib.request.Request(url, headers={"User-Agent": "SolarSentinel/1.0"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def _refresh_live():
     """Refresh solar wind, Kp and X-ray flux from NOAA at most once a minute."""
     with _lock:
         if time.time() - _live["at"] < LIVE_TTL_SECONDS:
             return
-
-        async def fetch():
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                wind_ok = await main.fetch_solar_wind(client)
-                kp_ok = await main.fetch_kp(client)
-            state = main.cached_space_weather_state
-            state["pipeline_status"] = "HEALTHY" if wind_ok and kp_ok else "USING_CACHE_FALLBACK"
-            if wind_ok and kp_ok:
-                state["last_successful_fetch"] = main.utc_now_iso()
-            _live["xray_flux"] = await main.fetch_xray_flux()
-
-        asyncio.run(fetch())
+        ok = True
+        try:
+            speed = float(_get_json(rules.NOAA_SOLAR_WIND_URL)[0]["proton_speed"])
+            if speed > 0:
+                _live["solar_wind_speed"] = round(speed, 2)
+            bz = _get_json(rules.NOAA_MAG_FIELD_URL)[0].get("bz_gsm")
+            _live["bz_gsm"] = float(bz) if bz is not None else None
+        except Exception as e:
+            ok = False
+            print(f"[graft] solar wind fetch failed: {e}", flush=True)
+        try:
+            kp = rules.parse_kp(_get_json(rules.NOAA_KP_URL))
+            if kp is None:
+                raise ValueError("no Kp value in NOAA response")
+            _live["kp_index"] = kp
+        except Exception as e:
+            ok = False
+            print(f"[graft] Kp fetch failed: {e}", flush=True)
+        try:
+            readings = [r for r in _get_json(rules.NOAA_XRAY_URL)
+                        if r.get("energy") == "0.1-0.8nm" and r.get("flux") is not None]
+            _live["xray_flux"] = float(readings[-1]["flux"]) if readings else None
+        except Exception as e:
+            print(f"[graft] X-ray fetch failed: {e}", flush=True)
+        _live["pipeline_status"] = "HEALTHY" if ok else "USING_CACHE_FALLBACK"
+        if ok:
+            _live["last_successful_fetch"] = rules.utc_now_iso()
         _live["at"] = time.time()
 
 
-def _refresh_aurora() -> None:
+def _refresh_aurora():
     with _lock:
         if _aurora["data"] is not None and time.time() - _aurora["at"] < AURORA_TTL_SECONDS:
             return
         try:
-            response = httpx.get(main.NOAA_AURORA_URL, timeout=20.0)
-            response.raise_for_status()
-            _aurora["data"] = main.summarize_aurora(response.json())
+            _aurora["data"] = rules.summarize_aurora(_get_json(rules.NOAA_AURORA_URL, timeout=20.0))
             _aurora["at"] = time.time()
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        except Exception as e:
             print(f"[graft] aurora fetch failed: {e}", flush=True)
+
+
+def _flare(flux):
+    return {
+        "xray_flux_w_m2": flux,
+        "flare_class": rules.flare_class_from_flux(flux) if flux is not None else None,
+        "radio_blackout_scale": rules.radio_blackout_scale(flux) if flux is not None else 0,
+    }
 
 
 class SpaceWeather:
@@ -71,19 +105,15 @@ class SpaceWeather:
     def get_live_conditions() -> dict:
         """Current NOAA readings: Kp index, solar wind speed, Bz, X-ray flux and the NOAA G and R scales."""
         _refresh_live()
-        state = main.cached_space_weather_state
-        flux = _live["xray_flux"]
         return {
-            "timestamp": main.utc_now_iso(),
-            "pipeline_status": state["pipeline_status"],
-            "kp_index": state["kp_index"],
-            "geomagnetic_scale": main.geomagnetic_scale(state["kp_index"]),
-            "solar_wind_speed_km_s": state["solar_wind_speed"],
-            "bz_gsm_nt": state["bz_gsm"],
-            "xray_flux_w_m2": flux,
-            "flare_class": main.flare_class_from_flux(flux) if flux is not None else None,
-            "radio_blackout_scale": main.radio_blackout_scale(flux) if flux is not None else 0,
-            "last_successful_fetch": state["last_successful_fetch"],
+            "timestamp": rules.utc_now_iso(),
+            "pipeline_status": _live["pipeline_status"],
+            "kp_index": _live["kp_index"],
+            "geomagnetic_scale": rules.geomagnetic_scale(_live["kp_index"]),
+            "solar_wind_speed_km_s": _live["solar_wind_speed"],
+            "bz_gsm_nt": _live["bz_gsm"],
+            **_flare(_live["xray_flux"]),
+            "last_successful_fetch": _live["last_successful_fetch"],
         }
 
     @staticmethod
@@ -94,25 +124,23 @@ class SpaceWeather:
             speed, kp, simulated = 1200.0, 9.0, True
         else:
             _refresh_live()
-            speed = main.cached_space_weather_state["solar_wind_speed"]
-            kp = main.cached_space_weather_state["kp_index"]
-            simulated = False
+            speed, kp, simulated = _live["solar_wind_speed"], _live["kp_index"], False
         return {
-            "timestamp": main.utc_now_iso(),
-            "pipeline_status": main.cached_space_weather_state["pipeline_status"],
+            "timestamp": rules.utc_now_iso(),
+            "pipeline_status": _live["pipeline_status"],
             "simulation_active": simulated,
             "live_telemetry": {"speed": f"{speed} km/s", "kp_index": kp},
-            **main.compute_impact(speed, kp),
+            **rules.compute_impact(speed, kp),
         }
 
     @staticmethod
     def assess_custom_storm(solar_wind_speed_km_s: float, kp_index: float) -> dict:
         """What-if analysis: grid, aviation and CME arrival impact for any solar wind speed (km/s) and Kp (0-9)."""
-        kp = max(0.0, min(9.0, kp_index))
+        kp = max(0.0, min(9.0, float(kp_index)))
         return {
             "inputs": {"solar_wind_speed_km_s": solar_wind_speed_km_s, "kp_index": kp},
-            "geomagnetic_scale": main.geomagnetic_scale(kp),
-            **main.compute_impact(solar_wind_speed_km_s, kp),
+            "geomagnetic_scale": rules.geomagnetic_scale(kp),
+            **rules.compute_impact(float(solar_wind_speed_km_s), kp),
         }
 
     @staticmethod
@@ -120,23 +148,19 @@ class SpaceWeather:
         """Plain-language briefing: headline, summary and what it means for satellites, grids, radio/GPS and aurora."""
         _refresh_live()
         _refresh_aurora()
-        state = main.cached_space_weather_state
-        flux = _live["xray_flux"]
         aurora = _aurora["data"]
         inputs = {
-            "kp_index": state["kp_index"],
-            "geomagnetic_scale": main.geomagnetic_scale(state["kp_index"]),
-            "solar_wind_speed_km_s": state["solar_wind_speed"],
-            "bz_gsm_nt": state["bz_gsm"],
-            "xray_flux_w_m2": flux,
-            "flare_class": main.flare_class_from_flux(flux) if flux is not None else None,
-            "radio_blackout_scale": main.radio_blackout_scale(flux) if flux is not None else 0,
+            "kp_index": _live["kp_index"],
+            "geomagnetic_scale": rules.geomagnetic_scale(_live["kp_index"]),
+            "solar_wind_speed_km_s": _live["solar_wind_speed"],
+            "bz_gsm_nt": _live["bz_gsm"],
+            **_flare(_live["xray_flux"]),
             "aurora_north_boundary_lat": aurora["north_boundary_lat"] if aurora else None,
         }
         return {
-            "generated_at": main.utc_now_iso(),
+            "generated_at": rules.utc_now_iso(),
             "source": "template",
-            **main.build_template_briefing(inputs),
+            **rules.build_template_briefing(inputs),
             "inputs": inputs,
         }
 
@@ -147,10 +171,11 @@ class SpaceWeather:
         aurora = _aurora["data"]
         if aurora is None:
             return {"available": False}
+        edge = aurora["north_boundary_lat"]
         return {
             "available": True,
             **{k: v for k, v in aurora.items() if k not in ("points", "point_format")},
-            "visible_from_ladakh": aurora["north_boundary_lat"] is not None and aurora["north_boundary_lat"] <= 35,
+            "visible_from_ladakh": edge is not None and edge <= 35,
         }
 
     @staticmethod
