@@ -612,3 +612,11 @@ async def get_replay(event_id: str):
         "milestones": milestones,
         "frames": frames,
     }
+
+
+# ==========================================
+# GRAFTCODE: same methods over Graft (WebSocket), MCP and Vision, on this URL
+# ==========================================
+import graft_gateway  # noqa: E402
+
+graft_gateway.attach(app)
