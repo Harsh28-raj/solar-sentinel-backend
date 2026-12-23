@@ -1,5 +1,0 @@
-[project]
-name = "space-weather"
-version = "1.0.0"
-description = "SolarSentinel live space weather, exposed through Graftcode"
-requires-python = ">=3.8"

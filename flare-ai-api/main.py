@@ -258,6 +258,11 @@ async def get_solar_activity():
         raise HTTPException(status_code=502, detail=f"NOAA data unavailable: {err}") from err
 
 
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+async def root():
+    return {"service": "flare-ai-api", "status": "running", "docs": "/docs", "health": "/health"}
+
+
 @app.get("/health")
 async def health_check():
     return {

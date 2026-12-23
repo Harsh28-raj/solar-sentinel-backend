@@ -13,6 +13,7 @@ All services are FastAPI, return JSON, and need no authentication. CORS is open 
 - **Errors** use FastAPI's shape, `{"detail": "<message>"}`, with real status codes: **400** for bad input, **502** when an upstream source failed, **503** when the service isn't ready (model not loaded, no data yet).
 - **Fallbacks are flagged.** When a live value is replaced by a cached or default one, the response says so (`pipeline_status`, `*_live`, `tle_source`).
 - **Timestamps** are UTC ISO 8601, except satellite `last_updated` (`YYYY-MM-DD HH:MM:SS` UTC).
+- **Root:** `GET /` on every service returns `{"service": "<name>", "status": "running", "docs": "/docs", "health": "/health"}`.
 - **Cold starts:** after ~15 min idle the first request can take 30–60 s.
 - **Compatibility:** fields are only ever added. Removing or renaming one requires a new versioned path.
 
@@ -31,6 +32,7 @@ All services are FastAPI, return JSON, and need no authentication. CORS is open 
 | | GET | `/health` | Source freshness |
 | Flare AI | POST | `/api/v1/ai/predict-live` | CNN estimate on the latest NASA SDO image, plus NOAA's measured value |
 | | POST | `/api/v1/ai/flare-prediction` | CNN estimate on an uploaded image (multipart `file`) |
+| | GET | `/api/v1/solar/activity` | Active regions on the latest SDO sunspot image, NOAA flare probabilities, recent flares |
 | | GET | `/health` | Model status |
 
 ---
@@ -41,7 +43,7 @@ Files: `main.py` (routes, satellite list), `fetcher.py` (NOAA X-ray flux), `proc
 
 At startup the service serves the bundled `tle_snapshot.txt` immediately, then downloads CelesTrak's `active` group **in a background thread** and swaps it in when it arrives (CelesTrak can take over a minute, so it must never block startup or requests). The download is retried every 2 h. CelesTrak returns **403 if the same IP downloads a group twice within 2 h**, which happens after Render restarts; the service then stays on the snapshot until the next attempt (never sooner: repeated requests after a 403 can get the IP blocked).
 
-From the TLEs it keeps ~1000 real satellites: well-known names first (ISS, HST, GOES, INSAT, GSAT, IRNSS…), then an even sample of each orbit class (up to 200 GEO, 100 MEO, 50 HEO, the rest LEO). The list is deterministic, so search results match the dashboard.
+From the TLEs it keeps up to 1000 real satellites (all 850 in the bundled snapshot): well-known names first (ISS, HST, GOES, INSAT, GSAT, IRNSS…), then an even sample of each orbit class (up to 200 GEO, 100 MEO, 50 HEO, the rest LEO). The list is deterministic, so search results match the dashboard.
 
 On each `/api/helio-risk` call:
 
@@ -67,7 +69,7 @@ In quiet conditions almost nothing is CRITICAL. `curated_top_10` takes up to 4 C
     "tle_source": "celestrak"
   },
   "curated_top_10": [ /* up to 4 CRITICAL + 3 WARNING + 3 NOMINAL */ ],
-  "all_satellites": [ /* ~1000 items */ ]
+  "all_satellites": [ /* up to 1000 items; 850 from the snapshot */ ]
 }
 ```
 
@@ -99,7 +101,7 @@ Two sources, same shape as magstorm's `/health` below: `xray_flux` (live or fall
 
 ### `GET /api/search?name=<text>`
 
-Case-insensitive substring match on the in-memory list. Returns up to 15 satellite objects, with positions from the last `/api/helio-risk` call.
+Case-insensitive substring match on the in-memory list. Returns up to 15 satellite objects, with positions recomputed if they are more than 30 s old.
 
 ---
 
@@ -110,7 +112,7 @@ File: `main.py`. Background tasks poll NOAA and cache the values in memory:
 - Every 60 s: `products/summary/solar-wind-speed.json` → solar wind speed, `products/summary/solar-wind-mag-field.json` → Bz, `products/noaa-planetary-k-index.json` → latest Kp
 - Every 5 min: `json/ovation_aurora_latest.json` → aurora forecast
 
-If a poll fails, the last values stay in use and `pipeline_status` becomes `USING_CACHE_FALLBACK`. Defaults before the first fetch: 450 km/s, Kp 2.5.
+If a poll fails, the last values stay in use and `pipeline_status` becomes `USING_CACHE_FALLBACK`. Right after a cold start, live impact, briefing and aurora requests wait up to 15 s for the first NOAA fetch. If it fails, impact returns the defaults (450 km/s, Kp 2.5) with that status and the briefing is built from them; aurora has no defaults and returns 503 if a retry also fails. Live impact responses with the fallback status, and briefings with a missing source, are sent with `Cache-Control: no-store`.
 
 ### `GET /health`
 
@@ -148,7 +150,7 @@ NOAA OVATION forecast, with cells below 10% probability dropped (about 3–10k p
 
 ### `GET /api/v1/briefing`
 
-A plain-language summary of current conditions, cached for 1 hour (regenerated sooner if the storm level changes).
+A plain-language summary of current conditions, cached for 2 minutes, or 15 s when a source was missing (regenerated sooner if the storm level changes).
 
 ```json
 {

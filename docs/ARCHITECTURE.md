@@ -24,7 +24,7 @@ flowchart TB
         C1[("in-memory cache")]
         M1["/infrastructure/impact"]
         M2["/aurora"]
-        M3["/briefing (1 h cache)"]
+        M3["/briefing (2 min cache)"]
         P1 --> C1
         P2 --> C1
         C1 --> M1 & M2 & M3
@@ -52,7 +52,7 @@ flowchart TB
 | Input | Latest NASA SDO AIA 94 Å image (live) or an uploaded image |
 | Processing | Grayscale → 128×128 → CNN → log10 X-ray flux → flare class → risk level. For M and X results, OpenCV finds the brightest region on the solar disc |
 | Context | Latest NOAA GOES X-ray reading, returned as `measured_flare_class` |
-| State | Model weights loaded once at startup. No cache: every call downloads the current image |
+| State | Model weights loaded once at startup. The live estimate is cached (memory or Redis) and the image is downloaded again only when NASA publishes a new one, checked at most every 2 min |
 | Failure modes | Model missing → `/health` reports `degraded` and predictions return **503**. SDO unreachable → **502**. Bad upload → **400**. The service never invents a result |
 
 ### magstorm-api
@@ -61,8 +61,8 @@ flowchart TB
 |---|---|
 | Input | NOAA SWPC solar wind speed, magnetic field Bz, planetary Kp (every 60 s); OVATION aurora (every 5 min); GOES X-ray (on briefing) |
 | Processing | Kp → NOAA G-scale storm class; storm class → grid heatmap table (14 Indian grid nodes) and aviation table (4 routes); L1 → Earth travel time from wind speed |
-| State | Background `asyncio` pollers write to an in-memory cache, and requests read only from it, so a slow NOAA response never blocks a client |
-| Failure modes | A failed poll keeps the last good values and sets `pipeline_status: USING_CACHE_FALLBACK`. Defaults before the first successful poll: 450 km/s, Kp 2.5 |
+| State | Background `asyncio` pollers write to an in-memory cache that requests read from. Only right after a cold start do live impact, briefing and aurora requests wait, up to 15 s, for the first NOAA fetch. The briefing also fetches X-ray flux when it is regenerated (every 2 min, or 15 s if a source was missing) |
+| Failure modes | A failed poll keeps the last good values and sets `pipeline_status: USING_CACHE_FALLBACK`. Defaults before the first successful poll: 450 km/s, Kp 2.5. Live impact responses in this state, and incomplete briefings, are sent with `Cache-Control: no-store`. Aurora has no defaults and returns **503** |
 | Demo mode | `?mode=simulation` forces 1200 km/s and Kp 9.0 |
 
 ### satellite-risk-api
@@ -71,7 +71,7 @@ flowchart TB
 |---|---|
 | Input | CelesTrak TLEs; NOAA X-ray flux, Kp and ≥10 MeV proton flux |
 | Processing | For each satellite: SGP4 propagation to "now" → lat/lon/alt, orbit class from mean motion and eccentricity, age from the international designator, then the risk score (see [MODELS.md](MODELS.md)) |
-| State | Satellite list in memory. NOAA values cached for 60 s |
+| State | Satellite list in memory. NOAA values cached for 60 s, computed positions for 30 s (`/api/search` recomputes older ones) |
 | Startup | Loads the bundled `tle_snapshot.txt` immediately, then tries CelesTrak in a **background thread** (connect 10 s / read 60 s timeout) and swaps the list in when it arrives. Retries no more than once every 2 h |
 | Failure modes | CelesTrak returns **403** for repeat downloads within 2 h, and it is not reachable from Render's network at all. In both cases the service keeps serving the snapshot (`tle_source: "snapshot"`). NOAA down → fallback values with `*_live: false` |
 

@@ -53,7 +53,7 @@ Expect up to 60 s for the first response if a service was asleep.
 | Signal | Meaning | Action |
 |---|---|---|
 | flare `status: degraded` | Model weights failed to load | Check the build log. `solar_sentinel_cnn.pth` must be the 34 MB file, not a Git LFS pointer |
-| magstorm `pipeline_status: USING_CACHE_FALLBACK` | Last NOAA poll failed; serving cached values | Usually transient. If it persists, check that NOAA URLs still respond |
+| magstorm `pipeline_status: USING_CACHE_FALLBACK` | Last NOAA poll failed, or none has finished yet after a cold start; serving cached or default values | Usually transient. If it persists, check that NOAA URLs still respond |
 | satellite `celestrak_tle.ok: false` | Running on the bundled snapshot | Expected on Render (CelesTrak is unreachable from there). Refresh the snapshot regularly |
 | `*_live: false` in satellite metadata | NOAA value is a fallback constant | Transient. Check the NOAA endpoint |
 
@@ -68,6 +68,8 @@ curl -fsS -o tle_snapshot.txt "https://celestrak.org/NORAD/elements/gp.php?GROUP
 wc -l tle_snapshot.txt
 git commit -am "Refresh TLE snapshot" && git push      # triggers a redeploy
 ```
+
+> **Note:** the committed snapshot is not a plain `active` download. It is a curated list of 850 satellites (2,550 lines) drawn from several CelesTrak groups (`active`, `visual`, `beidou`). The command above overwrites it with the `active` group only, so the satellite list changes. To keep the list, update the TLEs of the same 850 satellites instead.
 
 CelesTrak allows one download of a group per 2 h per IP. If `active` times out, download smaller groups (`stations`, `gnss`, `geo`, `weather`, `science`, `starlink`…) and concatenate them.
 
@@ -99,7 +101,7 @@ If Redis is missing or unreachable the services keep working from memory (`"cach
 |---|---|---|
 | `POST /api/v1/ai/predict-live` | until NASA publishes a new SDO image (checked every 2 min with a HEAD request) | NOAA's measured value is refreshed on every re-check; ~4 s → a few ms |
 | `GET /api/helio-risk` | 30 s | plus gzip: ~330 kB → ~25 kB |
-| MagStorm endpoints | browser `Cache-Control`: impact 15 s, briefing/aurora 120 s, replay 1 day | values refresh upstream every 60 s |
+| MagStorm endpoints | browser `Cache-Control`: impact 15 s, briefing/aurora 120 s, replay 1 day; `no-store` for fallback or incomplete live data | wind and Kp refresh every 60 s, aurora every 5 min; the briefing is regenerated every 2 min |
 
 ## Keeping the services awake
 

@@ -1,9 +1,6 @@
-"""SolarSentinel space-weather rules: pure functions, standard library only.
+"""SolarSentinel space-weather rules: pure functions, no network or framework code.
 
-Shared by the FastAPI app (main.py) and the Graftcode module (graft_module/),
-so REST and Graftcode give identical answers. Keep this file free of
-third-party imports: the Graftcode Gateway runs it on the system Python,
-which cannot load packages compiled for the service's Python.
+Live mode, simulation mode and Storm Replay all use these, so they give consistent answers.
 """
 import math
 from datetime import datetime, timezone

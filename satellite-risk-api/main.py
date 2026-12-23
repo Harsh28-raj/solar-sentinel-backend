@@ -46,7 +46,7 @@ tle_cache = {"sats": [], "fetched_at": 0.0, "loaded_at": 0.0, "source": None, "e
 celestrak_lock = threading.Lock()
 space_weather_cache = {"data": None, "fetched_at": 0.0}
 master_satellites_list = []
-last_report = {"time": None, "flux_live": False}
+last_report = {"time": None, "at": 0.0, "flux_live": False}
 
 def evenly_spaced(items, count):
     if count >= len(items):
@@ -137,6 +137,7 @@ def generate_full_report():
 
     master_satellites_list = temp
     last_report["time"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    last_report["at"] = time.time()
     last_report["flux_live"] = solar_data["metadata"].get("live", False)
     return solar_data
 
@@ -174,6 +175,11 @@ def get_risk_dashboard(response: Response):
     cache.set("helio_risk", result, HELIO_CACHE_SECONDS)
     return result
 
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+def root():
+    return {"service": "satellite-risk-api", "status": "running", "docs": "/docs", "health": "/health"}
+
+
 @app.get("/health")
 def health_check():
     """Per-source freshness for the frontend status bar"""
@@ -206,7 +212,8 @@ def health_check():
 
 @app.get("/api/search")
 def search_satellite(name: str):
-    if not master_satellites_list:
+    # Satellites move, so don't search positions from an old report
+    if not master_satellites_list or time.time() - last_report["at"] > HELIO_CACHE_SECONDS:
         generate_full_report()
     query = name.upper().strip()
     results = [s for s in master_satellites_list if query in s['name'].upper()]
